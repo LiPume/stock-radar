@@ -348,6 +348,7 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
     )
     change_pct = float(quote["change_pct"]) if quote_ok else None
     settled_date = getattr(item, "settled_date", None) or None
+    settled_today_profit = getattr(item, "settled_today_profit", None)
     qdate = (quote.get("quote_date") if quote else None) or as_of.isoformat()
     settled_for_quote = bool(settled_date and qdate and settled_date >= qdate)
 
@@ -361,17 +362,27 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
     if quote_ok and change_pct is not None:
         if settled_for_quote:
             settled_end = max(0.0, current_value - today_pending_buy)
-            factor = 1.0 + change_pct / 100.0
-            est_today_profit = _round2(settled_end - settled_end / factor) if factor > 0.01 else 0.0
+            if settled_today_profit is not None and settled_date == qdate:
+                est_today_profit = _round2(float(settled_today_profit))
+                prev_earning_base = _round2(max(0.0, settled_end - est_today_profit))
+            else:
+                factor = 1.0 + change_pct / 100.0
+                prev_earning_base = _round2(settled_end / factor) if factor > 0.01 else settled_end
+                est_today_profit = _round2(settled_end - prev_earning_base) if factor > 0.01 else 0.0
             est_cumulative_profit = cumulative_profit
             est_current_value = current_value
         else:
-            earning_base = max(0.0, current_value - today_pending_buy)
-            est_today_profit = _round2(earning_base * change_pct / 100.0)
+            prev_earning_base = _round2(max(0.0, current_value - today_pending_buy))
+            est_today_profit = _round2(prev_earning_base * change_pct / 100.0)
             est_cumulative_profit = _round2(cumulative_profit + est_today_profit)
             est_current_value = _round2(max(0.0, current_value + est_today_profit))
     else:
-        est_today_profit = 0.0
+        prev_earning_base = _round2(max(0.0, current_value - today_pending_buy))
+        est_today_profit = (
+            _round2(float(settled_today_profit))
+            if (settled_for_quote and settled_today_profit is not None and settled_date == qdate)
+            else 0.0
+        )
         est_cumulative_profit = cumulative_profit
         est_current_value = current_value
 
@@ -398,11 +409,13 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
         "default_hold_days": int(item.default_hold_days) if item.default_hold_days is not None else 7,
         "current_value": current_value,
         "est_current_value": est_current_value,
+        "prev_earning_base": prev_earning_base,
         "cumulative_profit": cumulative_profit,
         "est_today_profit": est_today_profit,
         "est_cumulative_profit": est_cumulative_profit,
         "settled_date": settled_date,
         "settled_today": settled_for_quote,
+        "settled_today_profit": _round2(float(settled_today_profit)) if settled_today_profit is not None else None,
         "eligible_sell_amount": eligible_sell_amount,
         "locked_amount": locked_amount,
         "eligible_lots_principal": _round2(raw_eligible),
@@ -500,12 +513,19 @@ def evaluate_pool(
         pool_market = "CN"
     layer_amount = _round2(pool.total_budget / max(1, pool.total_layers))
     current_value = _round2(sum(i["current_value"] for i in active_items))
+    est_current_value = _round2(sum(i["est_current_value"] for i in active_items))
+    prev_earning_base = _round2(sum(i["prev_earning_base"] for i in active_items))
     current_layers = round(current_value / layer_amount, 2) if layer_amount > 0 else 0.0
     eligible_sell_amount = _round2(sum(i["eligible_sell_amount"] for i in active_items))
     locked_amount = _round2(sum(i["locked_amount"] for i in active_items))
     cumulative_profit = _round2(sum(i["cumulative_profit"] for i in active_items))
     est_today_profit = _round2(sum(i["est_today_profit"] for i in active_items))
     est_cumulative_profit = _round2(sum(i["est_cumulative_profit"] for i in active_items))
+    all_settled_today = bool(active_items) and all(i["settled_today"] for i in active_items)
+    if prev_earning_base > 0.01 and any(i["quote"]["ok"] or i["settled_today"] for i in active_items):
+        pool_change_pct: float | None = round(est_today_profit / prev_earning_base * 100.0, 2)
+    else:
+        pool_change_pct = None
 
     profit_target = _round2(pool.total_budget * pool.profit_take_ratio)
     profit_warn = _round2(pool.total_budget * pool.profit_warn_ratio)
@@ -747,12 +767,15 @@ def evaluate_pool(
         "pool_market": pool_market,
         "metrics": {
             "current_value": current_value,
+            "est_current_value": est_current_value,
             "current_layers": current_layers,
             "eligible_sell_amount": eligible_sell_amount,
             "locked_amount": locked_amount,
             "cumulative_profit": cumulative_profit,
             "est_today_profit": est_today_profit,
             "est_cumulative_profit": est_cumulative_profit,
+            "pool_change_pct": pool_change_pct if pool_change_pct is not None else (round(float(ref["change_pct"]), 2) if ref else None),
+            "all_settled_today": all_settled_today,
             "profit_target": profit_target,
             "profit_warn": profit_warn,
             "profit_progress_pct": profit_progress_pct,

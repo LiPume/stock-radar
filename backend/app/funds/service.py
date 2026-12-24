@@ -809,6 +809,7 @@ class FundService:
                 item.current_value = round(max(0.0, float(item.current_value) + gain), 2)
                 item.cumulative_profit = round(float(item.cumulative_profit) + gain, 2)
                 item.settled_date = qdate
+                item.settled_today_profit = gain
                 item.updated_at = stamp
                 settled_count += 1
         return settled_count
@@ -1125,11 +1126,13 @@ class FundService:
             summary = {
                 "total_budget": round(sum(p["pool"]["total_budget"] for p in enabled), 2),
                 "total_value": round(sum(p["metrics"]["current_value"] for p in enabled), 2),
+                "total_est_value": round(sum(p["metrics"]["est_current_value"] for p in enabled), 2),
                 "total_eligible_sell": round(sum(p["metrics"]["eligible_sell_amount"] for p in enabled), 2),
                 "total_locked": round(sum(p["metrics"]["locked_amount"] for p in enabled), 2),
                 "total_cumulative_profit": round(sum(p["metrics"]["cumulative_profit"] for p in enabled), 2),
                 "total_est_today_profit": round(sum(p["metrics"]["est_today_profit"] for p in enabled), 2),
                 "total_est_cumulative_profit": round(sum(p["metrics"]["est_cumulative_profit"] for p in enabled), 2),
+                "all_settled_today": bool(enabled) and all(p["metrics"]["all_settled_today"] for p in enabled),
                 "action_count": sum(1 for p in enabled if p["decision"]["has_action"]),
                 "error_count": sum(1 for p in enabled if p["decision"]["action"] == "DATA_UNAVAILABLE"),
             }
@@ -1415,6 +1418,7 @@ class FundService:
         current_value: float,
         cumulative_profit: float,
         *,
+        today_profit: float | None = None,
         aligned_to_today: bool | None = None,
         settled_date: str | None = None,
         user_id: int | None = None,
@@ -1438,6 +1442,9 @@ class FundService:
             item.cumulative_profit = round(float(cumulative_profit), 2)
             if target_settled is not None:
                 item.settled_date = target_settled
+                item.settled_today_profit = (
+                    round(float(today_profit), 2) if (aligned_to_today is not False and today_profit is not None) else None
+                )
             item.synced_at = now
             item.updated_at = now
             return self._row_dict(item)
@@ -1470,6 +1477,10 @@ class FundService:
                 item.current_value = round(max(0.0, float(row["current_value"])), 2)
                 item.cumulative_profit = round(float(row["cumulative_profit"]), 2)
                 item.settled_date = anchor
+                raw_tp = row.get("today_profit")
+                item.settled_today_profit = (
+                    round(float(raw_tp), 2) if (aligned_to_today and raw_tp is not None) else None
+                )
                 item.synced_at = now
                 item.updated_at = now
                 updated += 1

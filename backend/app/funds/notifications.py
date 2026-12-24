@@ -153,9 +153,14 @@ def format_daily_report(evaluated_pools: list[dict], now: datetime) -> tuple[str
         lines.append(
             f"仓位 `{m['current_value']:.2f}/{pool['total_budget']:.0f}` 元 ｜ 满期免手续费可卖 `{m['eligible_sell_amount']:.2f}` 元 ｜ 锁定期 `{m['locked_amount']:.2f}` 元"
         )
-        lines.append(
-            f"累计收益 `{m['cumulative_profit']:+.2f}` 元（含今日估算 `{m['est_cumulative_profit']:+.2f}` 元 / 保收益线 `{m['profit_target']:.0f}` 元）"
-        )
+        if m.get("all_settled_today"):
+            lines.append(
+                f"累计收益 `{m['est_cumulative_profit']:+.2f}` 元（已含今日结算 / 保收益线 `{m['profit_target']:.0f}` 元）"
+            )
+        else:
+            lines.append(
+                f"累计收益 `{m['cumulative_profit']:+.2f}` 元（含今日估算 `{m['est_cumulative_profit']:+.2f}` 元 / 保收益线 `{m['profit_target']:.0f}` 元）"
+            )
         for note in entry["extra_notes"]:
             lines.append(f"💡 提示：{note}")
 

@@ -61,12 +61,26 @@ const txForm = reactive({
 
 const syncOpen = ref(false)
 const syncItemRef = ref<FundItemView | null>(null)
-const syncForm = reactive({ current_value: 0, cumulative_profit: 0, aligned_to_today: true })
+const syncForm = reactive({
+  current_value: 0,
+  cumulative_profit: 0,
+  today_profit: '' as string | number,
+  aligned_to_today: true,
+})
 
 const calibrateOpen = ref(false)
 const calibrateAlignedToday = ref(true)
 const calibrateRows = ref<
-  { item_id: number; pool_name: string; name: string; code: string; settled_date: string | null; current_value: number; cumulative_profit: number }[]
+  {
+    item_id: number
+    pool_name: string
+    name: string
+    code: string
+    settled_date: string | null
+    current_value: number
+    cumulative_profit: number
+    today_profit: string | number
+  }[]
 >([])
 
 const itemOpen = ref(false)
@@ -592,11 +606,23 @@ async function removeTx(tx: FundTx) {
   }
 }
 
+function parseOptionalNum(val: string | number): number | null {
+  if (val === '' || val == null) return null
+  const n = Number(val)
+  return Number.isFinite(n) ? n : null
+}
+
+function poolDisplayPct(entry: FundPoolView): number | null {
+  if (entry.metrics.pool_change_pct != null) return entry.metrics.pool_change_pct
+  return entry.reference_quote ? entry.reference_quote.change_pct : null
+}
+
 // Sync single item & batch calibrate all positions
 function openSync(item: FundItemView) {
   syncItemRef.value = item
   syncForm.current_value = item.current_value
   syncForm.cumulative_profit = item.cumulative_profit
+  syncForm.today_profit = item.settled_today_profit != null ? item.settled_today_profit : ''
   syncForm.aligned_to_today = isClosed.value || hasTodayOfficialNav.value || Boolean(item.settled_today)
   syncOpen.value = true
 }
@@ -609,6 +635,7 @@ async function saveSync() {
     await fundApi.syncItem(syncItemRef.value.id, {
       current_value: syncForm.current_value,
       cumulative_profit: syncForm.cumulative_profit,
+      today_profit: syncForm.aligned_to_today ? parseOptionalNum(syncForm.today_profit) : null,
       aligned_to_today: syncForm.aligned_to_today,
     })
     syncOpen.value = false
@@ -635,6 +662,7 @@ function openCalibrate() {
         settled_date: it.settled_date ?? null,
         current_value: it.current_value,
         cumulative_profit: it.cumulative_profit,
+        today_profit: it.settled_today_profit != null ? it.settled_today_profit : '',
       })
     }
   }
@@ -654,6 +682,7 @@ async function saveCalibrate() {
         item_id: r.item_id,
         current_value: Number(r.current_value) || 0,
         cumulative_profit: Number(r.cumulative_profit) || 0,
+        today_profit: calibrateAlignedToday.value ? parseOptionalNum(r.today_profit) : null,
       })),
     })
     data.value = res.dashboard
@@ -1113,11 +1142,11 @@ onMounted(() => {
         >
           <span class="fd-tabName">{{ poolShortName(entry.pool.name) }}</span>
           <span
-            v-if="entry.reference_quote"
+            v-if="poolDisplayPct(entry) != null"
             class="fd-tabPct"
-            :class="pnlClass(entry.reference_quote.change_pct)"
+            :class="pnlClass(poolDisplayPct(entry))"
           >
-            {{ signedPct(entry.reference_quote.change_pct) }}
+            {{ signedPct(poolDisplayPct(entry)) }}
           </span>
           <span v-else class="fd-tabPct flat">—</span>
         </button>
@@ -1154,11 +1183,11 @@ onMounted(() => {
                 {{ signedMoney(entry.metrics.est_today_profit) }}
               </strong>
               <span
-                v-if="entry.reference_quote"
+                v-if="poolDisplayPct(entry) != null"
                 class="fd-cardPct"
-                :class="pnlClass(entry.reference_quote.change_pct)"
+                :class="pnlClass(poolDisplayPct(entry))"
               >
-                {{ signedPct(entry.reference_quote.change_pct) }}
+                {{ signedPct(poolDisplayPct(entry)) }}
               </span>
               <span v-else class="fd-cardPct flat">待刷新</span>
             </div>
@@ -1199,6 +1228,9 @@ onMounted(() => {
             <div>
               <span>持有</span>
               <b>¥{{ shortMoney(entry.metrics.current_value) }}</b>
+              <small v-if="!entry.metrics.all_settled_today && Math.abs(entry.metrics.est_today_profit) >= 0.01">
+                含今日 ¥{{ shortMoney(entry.metrics.est_current_value) }}
+              </small>
             </div>
             <div>
               <span>满7天可卖</span>
@@ -1501,6 +1533,9 @@ onMounted(() => {
         </p>
         <label>当前持有金额（元）<input v-model.number="syncForm.current_value" type="number" step="0.01" min="0" required /></label>
         <label>持有收益 / 累计盈亏（元，亏损填负数）<input v-model.number="syncForm.cumulative_profit" type="number" step="0.01" required /></label>
+        <label v-if="syncForm.aligned_to_today">今日收益（元）<small>留空按正式净值自动算</small>
+          <input v-model="syncForm.today_profit" type="number" step="0.01" placeholder="留空自动算" />
+        </label>
         <div class="fd-alignBox">
           <div class="line">
             <span>这组数字已包含今日收益</span>
@@ -1555,9 +1590,10 @@ onMounted(() => {
               <strong>{{ row.name }}</strong>
               <span>{{ row.pool_name }} · {{ row.code }}<template v-if="row.settled_date"> · 齐{{ row.settled_date.slice(5) }}</template></span>
             </div>
-            <div class="formRow">
-              <label>持有金额（元）<input v-model.number="row.current_value" type="number" step="0.01" min="0" required /></label>
-              <label>持有收益（元）<input v-model.number="row.cumulative_profit" type="number" step="0.01" required /></label>
+            <div :class="calibrateAlignedToday ? 'fd-calGrid3' : 'formRow'">
+              <label>持有金额<input v-model.number="row.current_value" type="number" step="0.01" min="0" required /></label>
+              <label>持有收益<input v-model.number="row.cumulative_profit" type="number" step="0.01" required /></label>
+              <label v-if="calibrateAlignedToday">今日收益<input v-model="row.today_profit" type="number" step="0.01" placeholder="自动" /></label>
             </div>
           </div>
         </div>

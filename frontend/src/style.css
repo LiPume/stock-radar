@@ -2144,3 +2144,17 @@ label small {
   color: #64748b;
   white-space: nowrap;
 }
+.fd-calGrid3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.fd-calGrid3 label {
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+.fd-calGrid3 input {
+  min-height: 36px;
+  padding: 5px 7px;
+  font-size: 13px;
+}

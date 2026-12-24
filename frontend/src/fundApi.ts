@@ -115,11 +115,13 @@ export interface FundItemView {
   default_hold_days: number
   current_value: number
   est_current_value?: number
+  prev_earning_base?: number
   cumulative_profit: number
   est_today_profit: number
   est_cumulative_profit: number
   settled_date?: string | null
   settled_today?: boolean
+  settled_today_profit?: number | null
   eligible_sell_amount: number
   locked_amount: number
   eligible_lots_principal: number
@@ -164,12 +166,15 @@ export interface FundPoolView {
   pool_phase?: MarketPhase
   metrics: {
     current_value: number
+    est_current_value?: number
     current_layers: number
     eligible_sell_amount: number
     locked_amount: number
     cumulative_profit: number
     est_today_profit: number
     est_cumulative_profit: number
+    pool_change_pct?: number | null
+    all_settled_today?: boolean
     profit_target: number
     profit_warn: number
     profit_progress_pct: number
@@ -245,11 +250,13 @@ export interface FundDashboardData {
   summary: {
     total_budget: number
     total_value: number
+    total_est_value?: number
     total_eligible_sell: number
     total_locked: number
     total_cumulative_profit: number
     total_est_today_profit: number
     total_est_cumulative_profit: number
+    all_settled_today?: boolean
     action_count: number
     error_count: number
   }
@@ -337,12 +344,18 @@ export const fundApi = {
   deleteItem: (id: number) => api(`/funds/items/${id}`, 'DELETE'),
   syncItem: (
     id: number,
-    body: { current_value: number; cumulative_profit: number; aligned_to_today?: boolean; settled_date?: string },
+    body: {
+      current_value: number
+      cumulative_profit: number
+      today_profit?: number | null
+      aligned_to_today?: boolean
+      settled_date?: string
+    },
   ) => api(`/funds/items/${id}/sync`, 'POST', body),
   calibratePositions: (body: {
     aligned_to_today: boolean
     settled_date?: string
-    items: { item_id: number; current_value: number; cumulative_profit: number }[]
+    items: { item_id: number; current_value: number; cumulative_profit: number; today_profit?: number | null }[]
   }) => api<{ updated: number; settled_date: string; dashboard: FundDashboardData }>('/funds/positions/calibrate', 'POST', body),
   addTx: (itemId: number, body: Record<string, unknown>) => api(`/funds/items/${itemId}/transactions`, 'POST', body),
   patchTx: (txId: number, body: Record<string, unknown>) => api(`/funds/transactions/${txId}`, 'PATCH', body),

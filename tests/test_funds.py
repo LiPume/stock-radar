@@ -930,6 +930,29 @@ class FundApiIsolationTest(unittest.TestCase):
                 # Pool-level AND dashboard summary-level cumulative profit MUST ALSO NOT double-count!
                 self.assertEqual(cal["dashboard"]["pools"][0]["metrics"]["est_cumulative_profit"], 8.38)
                 self.assertEqual(cal["dashboard"]["summary"]["total_est_cumulative_profit"], 8.38)
+                # Verify explicit today_profit calibration (e.g. A-class day-1 fee) closes item -> pool -> summary 100%
+                ef_id = svc.dashboard()["pools"][0]["items"][1]["id"]
+                cal2 = svc.calibrate_positions(
+                    [
+                        {"item_id": hx_id, "current_value": 808.38, "cumulative_profit": 8.38},
+                        {"item_id": ef_id, "current_value": 52.86, "cumulative_profit": 2.86, "today_profit": 2.86},
+                    ],
+                    aligned_to_today=True,
+                )
+                robot_m = cal2["dashboard"]["pools"][0]["metrics"]
+                self.assertEqual(robot_m["current_value"], 861.24)
+                self.assertEqual(robot_m["est_today_profit"], 38.51)  # 35.65 + 2.86
+                self.assertEqual(robot_m["est_cumulative_profit"], 11.24)  # 8.38 + 2.86
+                # Weighted pool_change_pct = 38.51 / (861.24 - 38.51) * 100 = 4.68% (not tiny item's 6.35%!)
+                self.assertEqual(robot_m["pool_change_pct"], 4.68)
+                # Strict accounting closure across all pools == summary
+                s = cal2["dashboard"]["summary"]
+                self.assertEqual(s["total_value"], round(sum(p["metrics"]["current_value"] for p in cal2["dashboard"]["pools"]), 2))
+                self.assertEqual(s["total_est_today_profit"], round(sum(p["metrics"]["est_today_profit"] for p in cal2["dashboard"]["pools"]), 2))
+                self.assertEqual(s["total_est_cumulative_profit"], round(sum(p["metrics"]["est_cumulative_profit"] for p in cal2["dashboard"]["pools"]), 2))
+                self.assertEqual(round(s["total_eligible_sell"] + s["total_locked"], 2), s["total_value"])
+                # Restore ef_id to 0 before continuing multi-day compounding test on hx_id
+                svc.sync_item_position(ef_id, 0.0, 0.0, aligned_to_today=True)
 
                 # Step 2: Tomorrow intraday (2026-12-25 14:35), ETF rises +2.199% -> holdings est = +2.00%
                 day_state["now"] = datetime(2026, 12, 25, 14, 35, tzinfo=SHANGHAI)

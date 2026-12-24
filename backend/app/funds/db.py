@@ -209,6 +209,7 @@ class FundItem(FundBase):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     synced_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
     settled_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    settled_today_profit: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
     updated_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
 
@@ -382,6 +383,8 @@ class FundDB:
                 conn.exec_driver_sql("ALTER TABLE fund_items ADD COLUMN position_ratio FLOAT")
             if "settled_date" not in item_cols:
                 conn.exec_driver_sql("ALTER TABLE fund_items ADD COLUMN settled_date VARCHAR(16)")
+            if "settled_today_profit" not in item_cols:
+                conn.exec_driver_sql("ALTER TABLE fund_items ADD COLUMN settled_today_profit FLOAT")
 
             if "quote_date" not in quote_cols:
                 conn.exec_driver_sql("ALTER TABLE fund_quotes ADD COLUMN quote_date VARCHAR(16)")

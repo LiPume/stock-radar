@@ -111,6 +111,7 @@ class FundItemPatch(FundPayload):
 class FundPositionSync(FundPayload):
     current_value: float = Field(ge=0, le=10_000_000)
     cumulative_profit: float = Field(ge=-10_000_000, le=10_000_000)
+    today_profit: float | None = Field(default=None, ge=-10_000_000, le=10_000_000)
     aligned_to_today: bool | None = None
     settled_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
 
@@ -119,6 +120,7 @@ class BatchCalibrateItem(FundPayload):
     item_id: int = Field(ge=1)
     current_value: float = Field(ge=0, le=10_000_000)
     cumulative_profit: float = Field(ge=-10_000_000, le=10_000_000)
+    today_profit: float | None = Field(default=None, ge=-10_000_000, le=10_000_000)
 
 
 class BatchCalibrateInput(FundPayload):
@@ -383,6 +385,7 @@ def create_fund_router(require_fund_user, envelope) -> APIRouter:
             item_id,
             payload.current_value,
             payload.cumulative_profit,
+            today_profit=payload.today_profit,
             aligned_to_today=payload.aligned_to_today,
             settled_date=payload.settled_date,
             user_id=user_id,
