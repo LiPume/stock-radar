@@ -160,6 +160,7 @@ export interface FundDashboardData {
   as_of: string
   trade_date: string
   is_trading_day: boolean
+  market_phase?: 'PRE_OPEN' | 'TRADING' | 'CLOSED' | 'HOLIDAY'
   calendar_covered: boolean
   summary: {
     total_budget: number

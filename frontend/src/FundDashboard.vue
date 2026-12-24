@@ -1,12 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { Icon as VanIcon, Popup as VanPopup, Switch as VanSwitch, showConfirmDialog } from 'vant'
 import { timeText } from './api'
 import { deliveryText } from './display'
 import {
   fundApi,
   money,
-  providerLabel,
   signedMoney,
   signedPct,
   type FundDashboardData,
@@ -28,11 +27,15 @@ const note = ref('')
 const data = ref<FundDashboardData | null>(null)
 const history = ref<FundHistoryData | null>(null)
 
-const showFullNotice = ref(false)
-const showHistory = ref(false)
-const expandedLots = ref<Record<number, boolean>>({})
+const activeIndex = ref(0)
+const deckRef = ref<HTMLElement | null>(null)
+const expandedItems = ref<Record<number, boolean>>({})
 
-// Modals
+// Drawers & modals
+const disciplineOpen = ref(false)
+const showFullNotice = ref(false)
+const historyOpen = ref(false)
+
 const txOpen = ref(false)
 const txItem = ref<FundItemView | null>(null)
 const txPool = ref<FundPoolView | null>(null)
@@ -94,37 +97,169 @@ const settingsForm = reactive<FundSettings>({
 })
 
 const todayDate = computed(() => data.value?.trade_date || new Date().toISOString().slice(0, 10))
+const phase = computed(() => data.value?.market_phase || (data.value?.is_trading_day ? 'TRADING' : 'HOLIDAY'))
+const isClosed = computed(() => phase.value === 'CLOSED' || phase.value === 'HOLIDAY')
 
-function decisionClass(severity: string) {
-  if (severity === 'ALERT') return 'alert'
-  if (severity === 'BUY') return 'buy'
-  if (severity === 'SELL') return 'sell'
-  if (severity === 'ERROR') return 'issue'
-  if (severity === 'MUTED') return 'muted'
-  return 'ok'
+const phaseBadge = computed(() => {
+  if (phase.value === 'TRADING') return { cls: 'live', text: `盘中 · ${data.value?.settings.report_time || '14:35'} 提醒` }
+  if (phase.value === 'CLOSED') return { cls: 'closed', text: '已收盘 · 明日操作' }
+  if (phase.value === 'PRE_OPEN') return { cls: 'pre', text: '盘前 · 待开盘' }
+  return { cls: 'closed', text: '休市 · 上日收盘' }
+})
+
+const latestQuoteTime = computed(() => {
+  const times: string[] = []
+  for (const p of data.value?.pools || []) {
+    for (const it of p.items) {
+      if (it.quote.fetched_at) times.push(it.quote.fetched_at)
+    }
+  }
+  times.sort()
+  return times.length ? times[times.length - 1] : null
+})
+
+function pnlClass(v: number | null | undefined) {
+  if (v == null || Math.abs(v) < 0.005) return 'flat'
+  return v > 0 ? 'profit' : 'loss'
 }
 
-function pctClass(v: number | null | undefined) {
-  if (v == null) return ''
-  if (v > 0) return 'up'
-  if (v < 0) return 'down'
-  return ''
+function shortMoney(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return '—'
+  return Math.abs(v) >= 100 && Math.abs(v - Math.round(v)) < 0.01 ? String(Math.round(v)) : v.toFixed(2)
 }
 
-function layerBarWidth(layers: number, total: number) {
-  const pct = (layers / Math.max(1, total)) * 100
-  return Math.max(0, Math.min(100, pct)).toFixed(1) + '%'
+function zoneMeta(entry: FundPoolView): { zone: 'safe' | 'daily' | 'rebound' | 'cap'; label: string } {
+  const lv = entry.metrics.current_layers
+  const p = entry.pool
+  if (lv >= p.max_buy_layers - 0.001) return { zone: 'cap', label: '封顶区' }
+  if (lv > p.daily_target_layers + 0.001) return { zone: 'rebound', label: '博反弹区' }
+  if (lv > p.safe_min_layers + 0.001) return { zone: 'daily', label: '日常区' }
+  return { zone: 'safe', label: '安全仓' }
 }
 
-function profitBarWidth(progress: number) {
-  return Math.max(0, Math.min(100, progress)).toFixed(1) + '%'
+function layerBlockZone(idx: number, entry: FundPoolView): 'safe' | 'daily' | 'rebound' | 'cap' {
+  if (idx <= entry.pool.safe_min_layers) return 'safe'
+  if (idx <= entry.pool.daily_target_layers) return 'daily'
+  if (idx <= entry.pool.max_buy_layers) return 'rebound'
+  return 'cap'
 }
 
-async function load() {
+function layerBlockFill(idx: number, currentLayers: number): string {
+  const fill = Math.max(0, Math.min(1, currentLayers - (idx - 1)))
+  return `${(fill * 100).toFixed(0)}%`
+}
+
+function compactAction(entry: FundPoolView): { cls: string; title: string; sub: string } {
+  const dec = entry.decision
+  const m = entry.metrics
+  if (dec.action === 'DATA_UNAVAILABLE') {
+    return { cls: 'warn', title: '行情暂缺', sub: '点右上角刷新' }
+  }
+  if (isClosed.value) {
+    const todayPnl = m.est_today_profit
+    const pnlText =
+      Math.abs(todayPnl) < 0.005
+        ? '今日平盘 ¥0.00'
+        : todayPnl > 0
+          ? `今日赚 +¥${money(todayPnl)}`
+          : `今日亏 -¥${money(Math.abs(todayPnl))}`
+    const refHint =
+      dec.action === 'TAKE_PROFIT_25'
+        ? '已达25%线·明早留意清仓'
+        : dec.action === 'BUY_DIP'
+          ? `收盘参照：${dec.suggested_layers_text}`
+          : dec.action === 'SELL_RALLY'
+            ? `收盘参照：${dec.suggested_layers_text}`
+            : '15:00 已截止下单'
+    return { cls: pnlClass(todayPnl), title: pnlText, sub: refHint }
+  }
+  if (dec.action === 'TAKE_PROFIT_25') {
+    return { cls: 'alert', title: `触及25% · 清到底仓 ¥${shortMoney(m.base_amount)}`, sub: `需卖 ¥${shortMoney(dec.suggested_max_amount)}` }
+  }
+  if (dec.action === 'BUY_DIP') {
+    const amt =
+      Math.abs(dec.suggested_min_amount - dec.suggested_max_amount) < 0.01
+        ? `¥${shortMoney(dec.suggested_max_amount)}`
+        : `¥${shortMoney(dec.suggested_min_amount)}~${shortMoney(dec.suggested_max_amount)}`
+    return { cls: 'buy', title: `${dec.suggested_layers_text} · ${amt}`, sub: '15:00 前补仓' }
+  }
+  if (dec.action === 'SELL_RALLY') {
+    return { cls: 'sell', title: `${dec.suggested_layers_text} · 约 ¥${shortMoney(dec.suggested_min_amount)}`, sub: '仅卖满7天' }
+  }
+  if (dec.action === 'HOLD_SAFE') {
+    return { cls: 'safe', title: `≤${entry.pool.safe_min_layers}层安全仓 · 不动`, sub: '大涨不卖底仓' }
+  }
+  if (dec.action === 'HOLD_MAX_LAYERS') {
+    return { cls: 'cap', title: `已达${entry.pool.max_buy_layers}层上限 · 不动`, sub: '继续跌不加仓' }
+  }
+  if (dec.action === 'HOLD_LOCKED') {
+    return { cls: 'muted', title: '无满7天份额 · 睡觉', sub: '未满7天不做T' }
+  }
+  if (dec.action === 'WATCH_DIP') {
+    return { cls: 'muted', title: '小跌 · 睡觉或补0.25层', sub: `约 ¥${shortMoney(dec.suggested_max_amount)}` }
+  }
+  return { cls: 'muted', title: '无信号 · 安心睡觉', sub: '< +2% 不操作' }
+}
+
+function poolShortName(name: string): string {
+  return name.replace(/方向$/, '')
+}
+
+function selectCard(idx: number) {
+  activeIndex.value = idx
+  const track = deckRef.value
+  if (!track) return
+  const card = track.children[idx] as HTMLElement | undefined
+  if (card) {
+    card.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' })
+  }
+}
+
+function onDeckScroll() {
+  const track = deckRef.value
+  if (!track || !track.children.length) return
+  const center = track.scrollLeft + track.clientWidth / 2
+  let best = 0
+  let bestDist = Infinity
+  for (let i = 0; i < track.children.length; i++) {
+    const el = track.children[i] as HTMLElement
+    const elCenter = el.offsetLeft + el.offsetWidth / 2
+    const d = Math.abs(elCenter - center)
+    if (d < bestDist) {
+      bestDist = d
+      best = i
+    }
+  }
+  activeIndex.value = best
+}
+
+function toggleItem(itemId: number) {
+  expandedItems.value = { ...expandedItems.value, [itemId]: !expandedItems.value[itemId] }
+}
+
+function shouldAutoRefresh(d: FundDashboardData): boolean {
+  const allItems = d.pools.flatMap((p) => p.items.filter((i) => i.enabled))
+  if (!allItems.length) return false
+  if (allItems.some((i) => !i.quote.ok)) return true
+  if (d.market_phase === 'TRADING') return true
+  if (d.market_phase === 'CLOSED') {
+    // If latest fetched quote is before today's 15:00 close, auto-refresh once so closing prices show immediately!
+    const cutoff = `${d.trade_date}T15:00:00`
+    return allItems.some((i) => !i.quote.fetched_at || i.quote.fetched_at.slice(0, 19) < cutoff)
+  }
+  return false
+}
+
+async function load(autoRefresh = false) {
   loading.value = true
   error.value = ''
   try {
-    data.value = await fundApi.dashboard()
+    const d = await fundApi.dashboard()
+    data.value = d
+    if (activeIndex.value >= d.pools.length) activeIndex.value = 0
+    if (autoRefresh && shouldAutoRefresh(d)) {
+      void refreshQuotes(true)
+    }
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -132,24 +267,16 @@ async function load() {
   }
 }
 
-async function loadHistory() {
-  try {
-    history.value = await fundApi.history(20)
-  } catch (e) {
-    error.value = (e as Error).message
-  }
-}
-
-async function refreshQuotes() {
+async function refreshQuotes(silent = false) {
   if (refreshing.value) return
   refreshing.value = true
   error.value = ''
-  note.value = ''
+  if (!silent) note.value = ''
   try {
     data.value = await fundApi.refresh()
-    note.value = '已刷新全部监控 ETF 实时行情并重算 77 纪律'
+    if (!silent) note.value = isClosed.value ? '已更新收盘价' : '已更新实时价'
   } catch (e) {
-    error.value = (e as Error).message
+    if (!silent) error.value = (e as Error).message
   } finally {
     refreshing.value = false
   }
@@ -162,13 +289,9 @@ async function sendNowReport() {
   note.value = ''
   try {
     const res = await fundApi.sendReport()
-    await load()
-    if (showHistory.value) await loadHistory()
+    await load(false)
     const st = res.delivery?.status
-    note.value =
-      st === 'SENT'
-        ? '今日基金日报已推送至你的微信'
-        : `日报已生成（微信状态：${deliveryText(st)}${res.delivery?.reason ? ' · ' + res.delivery.reason : ''}）`
+    note.value = st === 'SENT' ? '日报已推到微信' : `微信：${deliveryText(st)}`
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -183,12 +306,8 @@ async function sendTestWechat() {
   note.value = ''
   try {
     const res = await fundApi.testNotification()
-    await load()
-    if (showHistory.value) await loadHistory()
-    note.value =
-      res.status === 'SENT'
-        ? '测试微信已发送到你的个人通道（不影响爸爸的股票提醒）'
-        : `测试未送达：${deliveryText(res.status)}${res.reason ? ' · ' + res.reason : ''}`
+    await load(false)
+    note.value = res.status === 'SENT' ? '测试消息已发送' : `未送达：${res.reason || deliveryText(res.status)}`
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -196,11 +315,17 @@ async function sendTestWechat() {
   }
 }
 
-function toggleLots(itemId: number) {
-  expandedLots.value = { ...expandedLots.value, [itemId]: !expandedLots.value[itemId] }
+async function openHistory() {
+  historyOpen.value = true
+  try {
+    history.value = await fundApi.history(15)
+  } catch (e) {
+    error.value = (e as Error).message
+  }
 }
 
-function openNewTx(pool: FundPoolView, item: FundItemView, direction: 'BUY' | 'SELL' = 'BUY') {
+// Transaction modal
+function openNewTx(pool: FundPoolView, item: FundItemView, direction: 'BUY' | 'SELL') {
   txPool.value = pool
   txItem.value = item
   txEditing.value = null
@@ -234,9 +359,9 @@ function openEditTx(pool: FundPoolView, item: FundItemView, tx: FundTx) {
   txOpen.value = true
 }
 
-function quickBuyLayers(multiplier: number) {
+function quickBuyLayers(mult: number) {
   if (!txPool.value) return
-  txForm.amount = Number((txPool.value.pool.layer_amount * multiplier).toFixed(2))
+  txForm.amount = Number((txPool.value.pool.layer_amount * mult).toFixed(2))
 }
 
 function quickSellFraction(frac: number, label: string) {
@@ -261,7 +386,7 @@ async function saveTx() {
         note: txForm.note,
         update_value: txForm.update_value,
       })
-      note.value = '交易批次已更新，已重算满 7 天份额'
+      note.value = '批次已更新'
     } else {
       await fundApi.addTx(txItem.value.id, {
         direction: txForm.direction,
@@ -273,10 +398,10 @@ async function saveTx() {
         note: txForm.note,
         update_value: txForm.update_value,
       })
-      note.value = txForm.direction === 'BUY' ? '已记录买入并更新仓位与确认日' : '已记录卖出并按先进先出扣减满期份额'
+      note.value = txForm.direction === 'BUY' ? '已记买入' : '已记卖出'
     }
     txOpen.value = false
-    await load()
+    await load(false)
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -288,7 +413,7 @@ async function removeTx(tx: FundTx) {
   try {
     await showConfirmDialog({
       title: '删除记录',
-      message: `确认删除 ${tx.trade_date} ${tx.direction === 'BUY' ? '买入' : '卖出'} ${money(tx.amount)} 元？`,
+      message: `删除 ${tx.trade_date} ${tx.direction === 'BUY' ? '买入' : '卖出'} ¥${money(tx.amount)}？`,
       confirmButtonText: '删除',
       cancelButtonText: '取消',
     })
@@ -297,13 +422,14 @@ async function removeTx(tx: FundTx) {
   }
   try {
     await fundApi.deleteTx(tx.id, false)
-    note.value = '交易记录已删除（如需同步总市值可点击“校对支付宝”）'
-    await load()
+    note.value = '已删除'
+    await load(false)
   } catch (e) {
     error.value = (e as Error).message
   }
 }
 
+// Sync modal
 function openSync(item: FundItemView) {
   syncItemRef.value = item
   syncForm.current_value = item.current_value
@@ -321,8 +447,8 @@ async function saveSync() {
       cumulative_profit: syncForm.cumulative_profit,
     })
     syncOpen.value = false
-    note.value = `已同步「${syncItemRef.value.name}」支付宝持有金额与累计收益`
-    await load()
+    note.value = '已校对支付宝持仓'
+    await load(false)
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -330,6 +456,7 @@ async function saveSync() {
   }
 }
 
+// Item modal
 function openItemModal(poolId: number, item: FundItemView | null) {
   itemEditing.value = item
   Object.assign(itemForm, {
@@ -356,13 +483,13 @@ async function saveItem() {
     const payload = { ...itemForm }
     if (itemEditing.value) {
       await fundApi.patchItem(itemEditing.value.id, payload)
-      note.value = '基金与 ETF 映射已更新'
+      note.value = '映射已更新'
     } else {
       await fundApi.createItem(payload)
-      note.value = '已新增基金监控映射'
+      note.value = '已添加基金'
     }
     itemOpen.value = false
-    await load()
+    await load(false)
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -374,7 +501,7 @@ async function removeItem(item: FundItemView) {
   try {
     await showConfirmDialog({
       title: '删除基金',
-      message: `确认移除「${item.name}（${item.proxy_etf_code}）」及其记账记录？`,
+      message: `移除「${item.name}」？`,
       confirmButtonText: '删除',
       cancelButtonText: '取消',
     })
@@ -384,13 +511,14 @@ async function removeItem(item: FundItemView) {
   try {
     await fundApi.deleteItem(item.id)
     itemOpen.value = false
-    note.value = '基金已删除'
-    await load()
+    note.value = '已移除'
+    await load(false)
   } catch (e) {
     error.value = (e as Error).message
   }
 }
 
+// Pool modal
 function openPoolModal(p: FundPoolView | null) {
   poolEditing.value = p
   Object.assign(poolForm, {
@@ -417,13 +545,18 @@ async function savePool() {
   try {
     if (poolEditing.value) {
       await fundApi.patchPool(poolEditing.value.pool.id, { ...poolForm })
-      note.value = '方向池参数已更新'
+      note.value = '预算已更新'
     } else {
       await fundApi.createPool({ ...poolForm })
-      note.value = '已新增方向池'
+      note.value = '已新增方向'
+      await load(false)
+      await nextTick()
+      if (data.value) selectCard(data.value.pools.length - 1)
+      poolOpen.value = false
+      return
     }
     poolOpen.value = false
-    await load()
+    await load(false)
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -431,9 +564,11 @@ async function savePool() {
   }
 }
 
+// Settings modal
 function openSettings() {
   if (!data.value) return
   Object.assign(settingsForm, data.value.settings)
+  disciplineOpen.value = false
   settingsOpen.value = true
 }
 
@@ -449,8 +584,8 @@ async function saveSettings() {
       discipline_notice: settingsForm.discipline_notice,
     })
     settingsOpen.value = false
-    note.value = '基金公告与提醒设置已保存'
-    await load()
+    note.value = '设置已保存'
+    await load(false)
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -458,356 +593,373 @@ async function saveSettings() {
   }
 }
 
-async function toggleHistoryPanel() {
-  showHistory.value = !showHistory.value
-  if (showHistory.value && !history.value) {
-    await loadHistory()
-  }
-}
-
 onMounted(() => {
-  void load()
+  void load(true)
 })
 </script>
 
 <template>
-  <section class="fundPage">
-    <div v-if="!isolated" class="fundTopBar">
-      <a href="#/" class="back"><van-icon aria-hidden="true" name="arrow-left" />返回股票雷达</a>
-      <span class="meta">独立页面 · 建议手机收藏 #/fund 直达</span>
-    </div>
-
-    <div class="pageHead fundHead">
-      <div>
-        <h1>我的基金 · 77 纪律</h1>
-        <p v-if="data">
-          {{ data.trade_date }}（{{ data.is_trading_day ? '交易日' : '休市日' }}）· 每日
-          {{ data.settings.report_time }} 独立微信推送
-        </p>
+  <section class="fd-shell">
+    <!-- 顶部极简总盈亏英雄条 + 右上角收起态「77纪律」 -->
+    <div class="fd-hero" v-if="data" :class="pnlClass(data.summary.total_est_today_profit)">
+      <div class="fd-heroTop">
+        <div class="fd-phase" :class="phaseBadge.cls">
+          <i class="fd-pulse"></i>{{ phaseBadge.text }}
+        </div>
+        <div class="fd-cornerTools">
+          <button
+            class="fd-iconPill"
+            :disabled="refreshing"
+            aria-label="刷新行情"
+            @click="refreshQuotes(false)"
+          >
+            <van-icon aria-hidden="true" name="replay" :class="{ spin: refreshing }" />
+          </button>
+          <button class="fd-disciplineCorner" @click="disciplineOpen = true">
+            <van-icon aria-hidden="true" name="bookmark-o" />77纪律
+          </button>
+        </div>
       </div>
-      <div class="fundHeadActions">
-        <button class="primary" :disabled="refreshing || loading" @click="refreshQuotes">
-          <van-icon aria-hidden="true" name="replay" :class="{ spin: refreshing }" />{{
-            refreshing ? '刷新行情中' : '刷新 ETF 行情'
-          }}
-        </button>
-        <button class="secondary" :disabled="sending || loading" @click="sendNowReport">
-          <van-icon aria-hidden="true" name="chat-o" />{{ sending ? '推送中…' : '推送日报' }}
-        </button>
+
+      <div class="fd-heroMain">
+        <div class="fd-todayBlock">
+          <span class="fd-label">{{ isClosed ? '今日收盘盈亏' : '今日估算盈亏' }}</span>
+          <strong class="fd-bigPnl" :class="pnlClass(data.summary.total_est_today_profit)">
+            {{ signedMoney(data.summary.total_est_today_profit) }}
+          </strong>
+        </div>
+        <div class="fd-metaGrid">
+          <div>
+            <span>总持仓</span>
+            <b>¥{{ shortMoney(data.summary.total_value) }}<small>/{{ shortMoney(data.summary.total_budget) }}</small></b>
+          </div>
+          <div>
+            <span>累计盈亏</span>
+            <b :class="pnlClass(data.summary.total_est_cumulative_profit)">
+              {{ signedMoney(data.summary.total_est_cumulative_profit) }}
+            </b>
+          </div>
+          <div>
+            <span>满7天可卖</span>
+            <b>¥{{ shortMoney(data.summary.total_eligible_sell) }}</b>
+          </div>
+          <div>
+            <span>更新</span>
+            <b>{{ latestQuoteTime ? timeText(latestQuoteTime).slice(-5) : '—' }}</b>
+          </div>
+        </div>
       </div>
     </div>
 
     <div v-if="error" class="error strip" role="alert">
-      {{ error }} <button class="linkBtn" @click="load">重新加载</button>
+      {{ error }} <button class="linkBtn" @click="load(false)">重试</button>
     </div>
-    <div v-if="note" class="notice strip" role="status">
+    <div v-if="note" class="fd-toast" role="status">
       {{ note }}
-      <button class="iconBtn" aria-label="关闭提示" @click="note = ''">
-        <van-icon aria-hidden="true" name="cross" />
-      </button>
+      <button class="iconBtn" aria-label="关闭" @click="note = ''"><van-icon aria-hidden="true" name="cross" /></button>
     </div>
 
-    <p v-if="loading && !data" class="mutedText" role="status">正在读取基金仓位与 77 纪律…</p>
+    <p v-if="loading && !data" class="mutedText" role="status">读取中…</p>
 
     <template v-if="data">
-      <!-- 全局总览 -->
-      <div class="summary fundSummary">
-        <div>
-          <span><i class="dot blue"></i>当前持仓 / 总预算</span>
-          <strong>¥{{ money(data.summary.total_value) }}</strong>
-          <small class="meta">总预算 ¥{{ money(data.summary.total_budget) }}</small>
-        </div>
-        <div>
-          <span><i class="dot good"></i>满期可免手续费卖</span>
-          <strong>¥{{ money(data.summary.total_eligible_sell) }}</strong>
-          <small class="meta">锁定期 ¥{{ money(data.summary.total_locked) }}</small>
-        </div>
-        <div>
-          <span><i class="dot amber"></i>预估累计收益</span>
-          <strong :class="pctClass(data.summary.total_est_cumulative_profit)">
-            {{ signedMoney(data.summary.total_est_cumulative_profit) }}
-          </strong>
-          <small class="meta">今日估算 {{ signedMoney(data.summary.total_est_today_profit) }}</small>
-        </div>
-        <div>
-          <span><i class="dot"></i>今日操作信号</span>
-          <strong>{{ data.summary.action_count }} 个</strong>
-          <small class="meta">
-            {{ data.status.sendkey_configured ? `微信额度 ${data.status.quota.used}/${data.status.quota.limit}` : '待配个人 SendKey' }}
-          </small>
-        </div>
-      </div>
-
-      <!-- 置顶 77 纪律公告栏 -->
-      <section class="panel fundBoard">
-        <div class="sectionTitle">
-          <div>
-            <h2>📌 77 交易纪律公告栏</h2>
-            <p class="meta">大跌不恐慌，大涨不贪心 · 稳稳把收益落入自己口袋</p>
-          </div>
-          <div class="fundInlineBtns">
-            <button class="linkBtn" @click="showFullNotice = !showFullNotice">
-              {{ showFullNotice ? '收起全文' : '展开完整纪律' }}
-            </button>
-            <button class="secondary compactBtn" @click="openSettings">
-              <van-icon aria-hidden="true" name="setting-o" />编辑公告/推送
-            </button>
-          </div>
-        </div>
-
-        <div class="ruleGrid">
-          <div class="ruleCard">
-            <strong>📉 大跌补仓（上限 8 层）</strong>
-            <ul>
-              <li>&lt; 3%：睡觉或补 0.25 层</li>
-              <li>3% ~ 3.99%：加 0.5 ~ 1 层</li>
-              <li>4% ~ 5.99%：加 1 层</li>
-              <li>6% ~ 7.99%：加 1.5 ~ 2 层</li>
-              <li>≥ 8%：直接加 2 层；达 8 层不动</li>
-            </ul>
-          </div>
-          <div class="ruleCard">
-            <strong>📈 大涨止盈（仅卖满 7 天）</strong>
-            <ul>
-              <li>&lt; +2.0%：微涨不提醒，睡觉</li>
-              <li>+2.0% ~ +3.99%：手动减 1 层</li>
-              <li>+4.0% ~ +4.99%：减 1/4（支付宝选）</li>
-              <li>+5.0% ~ +7.99%：减 1/3 ｜ ≥ 8% 减 1/2</li>
-              <li>硬规则：≤ 2 层安全仓一律不减仓</li>
-            </ul>
-          </div>
-          <div class="ruleCard">
-            <strong>🎯 25% 保收益 &amp; 仓位节奏</strong>
-            <ul>
-              <li>机器人（4000）：收益达 1000 清到底仓 400</li>
-              <li>恒科/软件（各 2000）：收益达 500 清到底仓 200</li>
-              <li>安全仓 2~3 层 ｜ 日常保持 5 层玩</li>
-              <li>大跌加到 8 层博完反弹立刻回收子弹回 5 层</li>
-            </ul>
-          </div>
-        </div>
-
-        <pre v-if="showFullNotice" class="disciplineText">{{ data.settings.discipline_notice }}</pre>
-      </section>
-
-      <!-- 三大方向池列表 -->
-      <div class="sectionTitle fundSectionBar">
-        <h2>方向监控池（{{ data.pools.length }} 个方向）</h2>
-        <button class="secondary compactBtn" @click="openPoolModal(null)">
-          <van-icon aria-hidden="true" name="plus" />新增方向池
+      <!-- 方向快切胶囊条 -->
+      <div class="fd-tabs">
+        <button
+          v-for="(entry, idx) in data.pools"
+          :key="entry.pool.id"
+          class="fd-tab"
+          :class="{ active: idx === activeIndex }"
+          @click="selectCard(idx)"
+        >
+          <span class="fd-tabName">{{ poolShortName(entry.pool.name) }}</span>
+          <span
+            v-if="entry.reference_quote"
+            class="fd-tabPct"
+            :class="pnlClass(entry.reference_quote.change_pct)"
+          >
+            {{ signedPct(entry.reference_quote.change_pct) }}
+          </span>
+          <span v-else class="fd-tabPct flat">—</span>
+        </button>
+        <button class="fd-tab fd-tabAdd" aria-label="新增方向" @click="openPoolModal(null)">
+          <van-icon aria-hidden="true" name="plus" />
         </button>
       </div>
 
-      <section v-for="entry in data.pools" :key="entry.pool.id" class="panel poolCard">
-        <div class="poolHeader">
-          <div>
-            <div class="poolTitleRow">
-              <h3>{{ entry.pool.name }}</h3>
-              <span class="tag" :class="decisionClass(entry.decision.severity)">
-                {{ entry.decision.suggested_layers_text }}
+      <!-- 名片式左右滑动卡片区 -->
+      <div ref="deckRef" class="fd-deck" @scroll.passive="onDeckScroll">
+        <article v-for="entry in data.pools" :key="entry.pool.id" class="fd-card">
+          <!-- 名片头：方向名 + 区域色标 + 今日红绿盈亏 -->
+          <div class="fd-cardHead">
+            <div>
+              <div class="fd-cardTitleRow">
+                <h2>{{ poolShortName(entry.pool.name) }}</h2>
+                <span class="fd-zonePill" :class="zoneMeta(entry).zone">
+                  {{ entry.metrics.current_layers.toFixed(1) }}层 · {{ zoneMeta(entry).label }}
+                </span>
+              </div>
+              <span class="fd-cardSub">1层 ¥{{ shortMoney(entry.pool.layer_amount) }} · 满仓 ¥{{ shortMoney(entry.pool.total_budget) }}</span>
+            </div>
+            <div class="fd-cardPnl">
+              <strong :class="pnlClass(entry.metrics.est_today_profit)">
+                {{ signedMoney(entry.metrics.est_today_profit) }}
+              </strong>
+              <span
+                v-if="entry.reference_quote"
+                class="fd-cardPct"
+                :class="pnlClass(entry.reference_quote.change_pct)"
+              >
+                {{ signedPct(entry.reference_quote.change_pct) }}
               </span>
-            </div>
-            <p class="meta">
-              满仓 ¥{{ money(entry.pool.total_budget) }}（{{ entry.pool.total_layers }} 层，1 层 = ¥{{
-                money(entry.pool.layer_amount)
-              }}）· 安全仓 {{ entry.pool.safe_min_layers }}~{{ entry.pool.safe_max_layers }} 层 · 25% 保收益线 ¥{{
-                money(entry.metrics.profit_target)
-              }}
-            </p>
-          </div>
-          <button class="secondary compactBtn" @click="openPoolModal(entry)">
-            <van-icon aria-hidden="true" name="edit" />调预算
-          </button>
-        </div>
-
-        <!-- 判定横幅 -->
-        <div class="decisionBanner" :class="decisionClass(entry.decision.severity)">
-          <strong>{{ entry.decision.headline }}</strong>
-          <p>{{ entry.decision.detail }}</p>
-          <p v-for="tip in entry.extra_notes" :key="tip" class="extraTip">💡 {{ tip }}</p>
-        </div>
-
-        <!-- 仓位层数与保收益进度 -->
-        <div class="meterRow">
-          <div class="meterBox">
-            <div class="meterHead">
-              <span>当前仓位 <b>{{ entry.metrics.current_layers.toFixed(2) }} / {{ entry.pool.total_layers }} 层</b></span>
-              <span class="meta">¥{{ money(entry.metrics.current_value) }} / ¥{{ money(entry.pool.total_budget) }}</span>
-            </div>
-            <div class="progressTrack">
-              <div class="progressFill" :style="{ width: layerBarWidth(entry.metrics.current_layers, entry.pool.total_layers) }"></div>
-              <span class="marker" style="left: 20%" title="2层安全仓"></span>
-              <span class="marker" style="left: 50%" title="5层日常仓"></span>
-              <span class="marker max" style="left: 80%" title="8层加仓上限"></span>
-            </div>
-            <div class="meterFoot">
-              <span>满期可卖 <b>¥{{ money(entry.metrics.eligible_sell_amount) }}</b></span>
-              <span>锁定期 ¥{{ money(entry.metrics.locked_amount) }}</span>
+              <span v-else class="fd-cardPct flat">待刷新</span>
             </div>
           </div>
 
-          <div class="meterBox">
-            <div class="meterHead">
-              <span>25% 保收益进度</span>
-              <b :class="pctClass(entry.metrics.est_cumulative_profit)">
-                {{ signedMoney(entry.metrics.est_cumulative_profit) }} / ¥{{ money(entry.metrics.profit_target) }}
-              </b>
+          <!-- 今日核心结论条（1 行无废话） -->
+          <div class="fd-actionStrip" :class="compactAction(entry).cls">
+            <strong>{{ compactAction(entry).title }}</strong>
+            <span>{{ compactAction(entry).sub }}</span>
+          </div>
+
+          <!-- 10 格四色分层卡尺（安全金 / 日常蓝 / 博反弹紫 / 封顶灰） -->
+          <div class="fd-rulerBox">
+            <div class="fd-rulerHead">
+              <span>仓位分层 <b>{{ entry.metrics.current_layers.toFixed(2) }} / {{ entry.pool.total_layers }}</b></span>
+              <button class="fd-tinyBtn" @click="openPoolModal(entry)">调参数</button>
             </div>
-            <div class="progressTrack">
+            <div class="fd-blocks" :style="{ gridTemplateColumns: `repeat(${entry.pool.total_layers}, minmax(0, 1fr))` }">
               <div
-                class="progressFill profit"
-                :class="{ warn: entry.metrics.near_profit_warning || entry.decision.action === 'TAKE_PROFIT_25' }"
-                :style="{ width: profitBarWidth(entry.metrics.profit_progress_pct) }"
-              ></div>
+                v-for="idx in entry.pool.total_layers"
+                :key="idx"
+                class="fd-block"
+                :class="[layerBlockZone(idx, entry), { filled: entry.metrics.current_layers >= idx - 0.45 }]"
+                :title="`第 ${idx} 层`"
+              >
+                <span class="fd-blockFill" :style="{ width: layerBlockFill(idx, entry.metrics.current_layers) }"></span>
+                <i>{{ idx }}</i>
+              </div>
             </div>
-            <div class="meterFoot">
-              <span>已同步收益 {{ signedMoney(entry.metrics.cumulative_profit) }}</span>
-              <span>今日盘中估算 {{ signedMoney(entry.metrics.est_today_profit) }}</span>
+            <div class="fd-legend">
+              <span><i class="lg safe"></i>1-{{ entry.pool.safe_min_layers }} 安全</span>
+              <span><i class="lg daily"></i>{{ entry.pool.safe_min_layers + 1 }}-{{ entry.pool.daily_target_layers }} 日常</span>
+              <span><i class="lg rebound"></i>{{ entry.pool.daily_target_layers + 1 }}-{{ entry.pool.max_buy_layers }} 反弹</span>
+              <span><i class="lg cap"></i>{{ entry.pool.max_buy_layers + 1 }}-{{ entry.pool.total_layers }} 封顶</span>
             </div>
           </div>
-        </div>
 
-        <!-- 池内基金 / ETF 映射卡片 -->
-        <div class="itemList">
-          <article v-for="item in entry.items" :key="item.id" class="fundItemCard">
-            <div class="fundItemTop">
-              <div>
-                <div class="fundItemName">
+          <!-- 3 项核心指标 -->
+          <div class="fd-kpiRow">
+            <div>
+              <span>持有</span>
+              <b>¥{{ shortMoney(entry.metrics.current_value) }}</b>
+            </div>
+            <div>
+              <span>满7天可卖</span>
+              <b class="fd-freeVal">¥{{ shortMoney(entry.metrics.eligible_sell_amount) }}</b>
+              <small v-if="entry.metrics.locked_amount > 0.01">锁 ¥{{ shortMoney(entry.metrics.locked_amount) }}</small>
+            </div>
+            <div>
+              <span>累计 / 25%线</span>
+              <b :class="pnlClass(entry.metrics.est_cumulative_profit)">
+                {{ signedMoney(entry.metrics.est_cumulative_profit) }}
+              </b>
+              <small>目标 ¥{{ shortMoney(entry.metrics.profit_target) }}</small>
+            </div>
+          </div>
+
+          <!-- 特别提示（仅在触发预警/30天A类/超5层时出现） -->
+          <div v-if="entry.extra_notes.length" class="fd-alerts">
+            <p v-for="tip in entry.extra_notes" :key="tip">{{ tip }}</p>
+          </div>
+
+          <!-- 池内 ETF 行情 + 点开记账 -->
+          <div class="fd-etfList">
+            <div v-for="item in entry.items" :key="item.id" class="fd-etfItem">
+              <button type="button" class="fd-etfRow" @click="toggleItem(item.id)">
+                <div class="fd-etfLeft">
                   <strong>{{ item.name }}</strong>
-                  <span class="pill">{{ item.share_class }} 类</span>
-                  <span v-if="item.fund_code" class="pill code">场外 {{ item.fund_code }}</span>
+                  <span>
+                    {{ item.proxy_etf_code.split('.')[0] }}
+                    <template v-if="item.fund_code">· {{ item.fund_code }}</template>
+                    · {{ item.share_class }}类
+                  </span>
                 </div>
-                <div class="etfRow">
-                  <span>盯盘 ETF：<b>{{ item.proxy_etf_code }}</b> {{ item.proxy_etf_name }}</span>
+                <div class="fd-etfMid">
                   <template v-if="item.quote.ok">
-                    <span class="quotePrice">现价 {{ item.quote.price?.toFixed(3) }}</span>
-                    <strong class="quotePct" :class="pctClass(item.quote.change_pct)">
-                      {{ signedPct(item.quote.change_pct) }}
-                    </strong>
-                    <small class="meta">{{ providerLabel(item.quote.provider) }}</small>
+                    <b>{{ item.quote.price?.toFixed(3) }}</b>
+                    <em :class="pnlClass(item.quote.change_pct)">{{ signedPct(item.quote.change_pct) }}</em>
                   </template>
-                  <span v-else class="warnBadge">{{ item.quote.error || '点击上方刷新 ETF 行情' }}</span>
+                  <em v-else class="flat">待刷新</em>
                 </div>
-              </div>
-              <div class="fundItemMoney">
-                <div>持有 <b>¥{{ money(item.current_value) }}</b></div>
-                <small class="meta">
-                  满期可卖 ¥{{ money(item.eligible_sell_amount) }} · 锁仓 ¥{{ money(item.locked_amount) }}
-                </small>
-                <small v-if="item.next_unlock" class="meta">
-                  最近解冻：{{ item.next_unlock.eligible_sell_date }}（还剩 {{ item.next_unlock.days_remaining }} 天，¥{{
-                    money(item.next_unlock.amount)
-                  }}）
-                </small>
-              </div>
-            </div>
-
-            <p v-if="item.notes" class="itemNote">{{ item.notes }}</p>
-
-            <div class="itemActions">
-              <button class="primary compactBtn" @click="openNewTx(entry, item, 'BUY')">+ 记买入</button>
-              <button class="secondary compactBtn" @click="openNewTx(entry, item, 'SELL')">- 记卖出</button>
-              <button class="secondary compactBtn" @click="openSync(item)">校对支付宝</button>
-              <button class="secondary compactBtn" @click="openItemModal(entry.pool.id, item)">改映射</button>
-              <button class="linkBtn" @click="toggleLots(item.id)">
-                {{ expandedLots[item.id] ? '收起批次' : `满7天批次 (${item.transactions.length})` }}
+                <div class="fd-etfRight">
+                  <b>¥{{ shortMoney(item.current_value) }}</b>
+                  <em :class="pnlClass(item.est_today_profit)">{{ signedMoney(item.est_today_profit) }}</em>
+                </div>
+                <van-icon aria-hidden="true" :name="expandedItems[item.id] ? 'arrow-up' : 'arrow-down'" class="fd-chev" />
               </button>
-            </div>
 
-            <div v-if="expandedLots[item.id]" class="lotList">
-              <p v-if="!item.transactions.length" class="meta">暂无记账记录，点击「+ 记买入」即可自动追踪满 7 天。</p>
-              <div v-for="tx in item.transactions" :key="tx.id" class="lotRow">
-                <div>
-                  <span class="tag" :class="tx.direction === 'BUY' ? 'buy' : 'sell'">
-                    {{ tx.direction === 'BUY' ? '买入' : '卖出' }}
-                  </span>
-                  <b>¥{{ money(tx.amount) }}</b>
-                  <span class="meta">
-                    下单 {{ tx.trade_date }}（{{ tx.before_cutoff ? '15点前' : '15点后' }}）→ 确认 {{ tx.confirm_date }}
-                  </span>
-                  <div class="meta">
-                    <template v-if="tx.direction === 'BUY' && tx.remaining_amount > 0.005 && tx.eligibility">
-                      剩 ¥{{ money(tx.remaining_amount) }} ·
-                      <b :class="tx.eligibility.eligible ? 'up' : 'warnInline'">
-                        {{
-                          tx.eligibility.eligible
-                            ? `✅ 已满 ${tx.min_hold_days} 天（免手续费）`
-                            : `⏳ 还剩 ${tx.eligibility.days_remaining} 天（${tx.eligibility.eligible_sell_date} 满 ${tx.min_hold_days} 天）`
-                        }}
-                      </b>
-                    </template>
-                    <template v-else-if="tx.direction === 'BUY'">已全部按先进先出卖出</template>
-                    <template v-if="tx.note"> · {{ tx.note }}</template>
+              <div v-if="expandedItems[item.id]" class="fd-etfDrawer">
+                <div class="fd-drawerBtns">
+                  <button class="fd-act buy" @click="openNewTx(entry, item, 'BUY')">+ 买</button>
+                  <button class="fd-act sell" @click="openNewTx(entry, item, 'SELL')">- 卖</button>
+                  <button class="fd-act" @click="openSync(item)">校对</button>
+                  <button class="fd-act" @click="openItemModal(entry.pool.id, item)">改映射</button>
+                </div>
+
+                <div class="fd-miniLots">
+                  <div v-if="item.next_unlock" class="fd-unlockTip">
+                    最近解冻：{{ item.next_unlock.eligible_sell_date }}（剩 {{ item.next_unlock.days_remaining }} 天 · ¥{{ shortMoney(item.next_unlock.amount) }}）
+                  </div>
+                  <div v-for="tx in item.transactions" :key="tx.id" class="fd-lotLine">
+                    <span class="fd-lotDir" :class="tx.direction === 'BUY' ? 'buy' : 'sell'">
+                      {{ tx.direction === 'BUY' ? '买' : '卖' }}
+                    </span>
+                    <b>¥{{ shortMoney(tx.amount) }}</b>
+                    <span class="fd-lotDate">{{ tx.trade_date.slice(5) }}→{{ tx.confirm_date.slice(5) }}</span>
+                    <span
+                      v-if="tx.direction === 'BUY' && tx.remaining_amount > 0.005 && tx.eligibility"
+                      class="fd-lotStat"
+                      :class="tx.eligibility.eligible ? 'ready' : 'wait'"
+                    >
+                      {{ tx.eligibility.eligible ? `满${tx.min_hold_days}天` : `剩${tx.eligibility.days_remaining}天` }}
+                    </span>
+                    <span v-else-if="tx.direction === 'BUY'" class="fd-lotStat done">已卖</span>
+                    <span class="fd-lotOps">
+                      <button type="button" @click="openEditTx(entry, item, tx)">改</button>
+                      <button type="button" class="del" @click="removeTx(tx)">删</button>
+                    </span>
                   </div>
                 </div>
-                <div class="lotBtns">
-                  <button class="linkBtn" @click="openEditTx(entry, item, tx)">改日期</button>
-                  <button class="linkBtn dangerLink" @click="removeTx(tx)">删</button>
-                </div>
               </div>
             </div>
-          </article>
-        </div>
-
-        <div class="poolFoot">
-          <span class="meta">{{ entry.pool.notes }}</span>
-          <button class="linkBtn" @click="openItemModal(entry.pool.id, null)">
-            <van-icon aria-hidden="true" name="plus" />在此方向添加基金/ETF
-          </button>
-        </div>
-      </section>
-
-      <!-- 独立微信推送状态与日报历史 -->
-      <section class="panel side fundChannelBox">
-        <div class="sectionTitle">
-          <div>
-            <h2>独立微信通道（仅推给自己）</h2>
-            <p class="meta">
-              使用独立环境变量 FUND_SERVERCHAN_SENDKEY，与爸爸的股票推送完全隔离
-            </p>
           </div>
-          <div class="fundInlineBtns">
-            <button class="secondary compactBtn" :disabled="sending" @click="sendTestWechat">发送测试微信</button>
-            <button class="linkBtn" @click="toggleHistoryPanel">
-              {{ showHistory ? '收起历史' : '查看日报与回执' }}
-            </button>
-          </div>
-        </div>
-        <div class="line">
-          <span>个人 SendKey</span>
-          <b>{{ data.status.sendkey_configured ? '已配置' : '未配置（请写进后端 .env）' }}</b>
-        </div>
-        <div class="line">
-          <span>自动提醒时间</span>
-          <b>{{ data.status.scheduler_enabled ? `交易日 ${data.settings.report_time}` : '调度未启用' }}</b>
-        </div>
-        <div class="line">
-          <span>下次自动触发</span>
-          <b>{{ timeText(data.status.next_report_at) }}</b>
-        </div>
-        <div class="line">
-          <span>最近推送回执</span>
-          <b>
-            {{ data.latest_delivery ? `${deliveryText(data.latest_delivery.status)} · ${timeText(data.latest_delivery.created_at)}` : '尚无推送' }}
-          </b>
-        </div>
-        <p v-if="data.latest_delivery?.reason" class="meta">{{ data.latest_delivery.reason }}</p>
 
-        <div v-if="showHistory && history" class="fundHistory">
-          <h3>最近日报记录</h3>
-          <p v-if="!history.reports.length" class="meta">暂无日报记录</p>
-          <details v-for="r in history.reports" :key="r.id" class="reportItem">
-            <summary>
-              <strong>{{ r.title }}</strong>
-              <span class="meta">{{ timeText(r.evaluated_at) }}</span>
-            </summary>
-            <pre class="reportBody">{{ r.body }}</pre>
-          </details>
+          <div class="fd-cardFoot">
+            <button class="fd-tinyBtn" @click="openItemModal(entry.pool.id, null)">+ 加基金</button>
+            <span class="fd-footHint">点基金行可记买卖 / 改日期</span>
+          </div>
+        </article>
+      </div>
+
+      <!-- 底部滑动指示点 -->
+      <div class="fd-dots" aria-label="切换方向名片">
+        <button
+          v-for="(entry, idx) in data.pools"
+          :key="entry.pool.id"
+          :class="{ active: idx === activeIndex }"
+          :aria-label="entry.pool.name"
+          @click="selectCard(idx)"
+        ></button>
+      </div>
+
+      <!-- 极简底部 1 行状态条 -->
+      <footer class="fd-footerBar">
+        <span class="fd-wxStat">
+          <i class="dot" :class="{ good: data.status.sendkey_configured && data.settings.notifications_enabled }"></i>
+          {{ data.settings.report_time }} 微信 · {{ data.status.quota.used }}/{{ data.status.quota.limit }}
+        </span>
+        <div class="fd-footerBtns">
+          <button :disabled="sending" @click="sendNowReport">{{ sending ? '发送中' : '发日报' }}</button>
+          <button @click="openHistory">历史</button>
+          <button @click="openSettings">设置</button>
         </div>
-      </section>
+      </footer>
     </template>
 
-    <!-- 弹窗 1：记买入 / 卖出 / 编辑批次 -->
+    <!-- 抽屉：收起在一角的「77 纪律」彩色速查卡 -->
+    <van-popup
+      :show="disciplineOpen"
+      position="bottom"
+      round
+      safe-area-inset-bottom
+      :style="{ maxHeight: '88dvh' }"
+      @click-overlay="disciplineOpen = false"
+    >
+      <div class="sheet fd-ruleSheet">
+        <div class="sectionTitle">
+          <h2>📌 77 交易纪律</h2>
+          <button type="button" class="iconBtn" aria-label="关闭" @click="disciplineOpen = false">
+            <van-icon aria-hidden="true" name="cross" />
+          </button>
+        </div>
+
+        <div class="fd-ruleCards">
+          <div class="fd-rCard dip">
+            <strong>大跌补仓 · 8层封顶</strong>
+            <div class="fd-rGrid">
+              <span>&lt; 3%</span><b>睡 / +0.25层</b>
+              <span>3%~4%</span><b>+0.5~1层</b>
+              <span>4%~6%</span><b>+1层</b>
+              <span>6%~8%</span><b>+1.5~2层</b>
+              <span>≥ 8%</span><b>+2层（8层停）</b>
+            </div>
+          </div>
+
+          <div class="fd-rCard rally">
+            <strong>大涨止盈 · 仅卖满7天</strong>
+            <div class="fd-rGrid">
+              <span>&lt; +2%</span><b>不卖，睡觉</b>
+              <span>+2%~4%</span><b>手动 -1层</b>
+              <span>+4%~5%</span><b>支付宝 -1/4</b>
+              <span>+5%~8%</span><b>支付宝 -1/3</b>
+              <span>≥ +8%</span><b>支付宝 -1/2</b>
+            </div>
+          </div>
+
+          <div class="fd-rCard safe">
+            <strong>安全底仓 &amp; 25% 保收益</strong>
+            <p><b>≤ 2 层</b>无论涨多少一律不减仓。</p>
+            <p>累计赚满预算 <b>25%</b> 一键清到 <b>1 层底仓</b>（机器人 1000→留400；恒科/软件 500→留200）。</p>
+          </div>
+
+          <div class="fd-rCard rebound">
+            <strong>仓位节奏</strong>
+            <p>安全仓 <b>2~3 层</b> ｜ 日常 <b>5 层</b> ｜ 大跌加到 <b>8 层</b>博完反弹立刻回收到 <b>5 层</b>。</p>
+          </div>
+        </div>
+
+        <div class="fd-ruleFoot">
+          <button class="linkBtn" @click="showFullNotice = !showFullNotice">
+            {{ showFullNotice ? '收起完整文字' : '查看完整备忘' }}
+          </button>
+          <button class="secondary compactBtn" @click="openSettings">编辑公告 / 提醒时间</button>
+        </div>
+        <pre v-if="showFullNotice && data" class="disciplineText">{{ data.settings.discipline_notice }}</pre>
+      </div>
+    </van-popup>
+
+    <!-- 抽屉：历史日报 -->
+    <van-popup
+      :show="historyOpen"
+      position="bottom"
+      round
+      safe-area-inset-bottom
+      :style="{ maxHeight: '85dvh' }"
+      @click-overlay="historyOpen = false"
+    >
+      <div class="sheet">
+        <div class="sectionTitle">
+          <h2>日报与微信回执</h2>
+          <button type="button" class="iconBtn" aria-label="关闭" @click="historyOpen = false">
+            <van-icon aria-hidden="true" name="cross" />
+          </button>
+        </div>
+        <div class="fd-histBar">
+          <button class="secondary compactBtn" :disabled="sending" @click="sendTestWechat">测个人微信</button>
+          <button class="primary compactBtn" :disabled="sending" @click="sendNowReport">立刻发日报</button>
+        </div>
+        <p v-if="!history?.reports.length" class="meta">暂无记录</p>
+        <details v-for="r in history?.reports || []" :key="r.id" class="reportItem">
+          <summary>
+            <strong>{{ r.title }}</strong>
+            <span class="meta">{{ timeText(r.evaluated_at) }}</span>
+          </summary>
+          <pre class="reportBody">{{ r.body }}</pre>
+        </details>
+      </div>
+    </van-popup>
+
+    <!-- 弹窗：记买卖 / 改批次 -->
     <van-popup
       :show="txOpen"
       position="bottom"
@@ -818,77 +970,64 @@ onMounted(() => {
     >
       <form class="sheet" @submit.prevent="saveTx">
         <div class="sectionTitle">
-          <h2>
-            {{ txEditing ? '修改交易批次' : txForm.direction === 'BUY' ? '记录买入 / 加仓' : '记录卖出 / 减仓' }}
-          </h2>
+          <h2>{{ txEditing ? '修改批次' : txForm.direction === 'BUY' ? '记买入' : '记卖出' }}</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="txOpen = false">
             <van-icon aria-hidden="true" name="cross" />
           </button>
         </div>
         <p v-if="txItem" class="meta">
-          {{ txItem.name }}（盯 {{ txItem.proxy_etf_code }}）· 当前持有 ¥{{ money(txItem.current_value) }} · 满期可卖 ¥{{
-            money(txItem.eligible_sell_amount)
-          }}
+          {{ txItem.name }} · 持有 ¥{{ money(txItem.current_value) }} · 满期可卖 ¥{{ money(txItem.eligible_sell_amount) }}
         </p>
 
         <div v-if="!txEditing" class="quickChips">
           <template v-if="txForm.direction === 'BUY' && txPool">
-            <button type="button" class="chipBtn" @click="quickBuyLayers(0.25)">0.25 层</button>
-            <button type="button" class="chipBtn" @click="quickBuyLayers(0.5)">0.5 层</button>
-            <button type="button" class="chipBtn" @click="quickBuyLayers(1)">1 层 (¥{{ txPool.pool.layer_amount }})</button>
-            <button type="button" class="chipBtn" @click="quickBuyLayers(1.5)">1.5 层</button>
-            <button type="button" class="chipBtn" @click="quickBuyLayers(2)">2 层</button>
+            <button type="button" class="chipBtn" @click="quickBuyLayers(0.25)">0.25层</button>
+            <button type="button" class="chipBtn" @click="quickBuyLayers(0.5)">0.5层</button>
+            <button type="button" class="chipBtn" @click="quickBuyLayers(1)">1层(¥{{ shortMoney(txPool.pool.layer_amount) }})</button>
+            <button type="button" class="chipBtn" @click="quickBuyLayers(1.5)">1.5层</button>
+            <button type="button" class="chipBtn" @click="quickBuyLayers(2)">2层</button>
           </template>
           <template v-else-if="txForm.direction === 'SELL' && txPool && txItem">
-            <button type="button" class="chipBtn" @click="txForm.amount = Math.min(txPool.pool.layer_amount, txItem.eligible_sell_amount || txItem.current_value)">
-              减 1 层
+            <button
+              type="button"
+              class="chipBtn"
+              @click="txForm.amount = Math.min(txPool.pool.layer_amount, txItem.eligible_sell_amount || txItem.current_value)"
+            >
+              -1层
             </button>
-            <button type="button" class="chipBtn" @click="quickSellFraction(0.25, '大涨 4% 减 1/4')">满期 1/4</button>
-            <button type="button" class="chipBtn" @click="quickSellFraction(1 / 3, '大涨 5% 减 1/3')">满期 1/3</button>
-            <button type="button" class="chipBtn" @click="quickSellFraction(0.5, '大涨 8% 减 1/2')">满期 1/2</button>
-            <button type="button" class="chipBtn" @click="quickSellFraction(1, '全部卖出')">全卖满期</button>
+            <button type="button" class="chipBtn" @click="quickSellFraction(0.25, '减1/4')">满期1/4</button>
+            <button type="button" class="chipBtn" @click="quickSellFraction(1 / 3, '减1/3')">满期1/3</button>
+            <button type="button" class="chipBtn" @click="quickSellFraction(0.5, '减1/2')">满期1/2</button>
+            <button type="button" class="chipBtn" @click="quickSellFraction(1, '全卖满期')">全卖满期</button>
           </template>
         </div>
 
-        <label>
-          交易金额（元）
-          <input v-model.number="txForm.amount" type="number" step="0.01" min="0.01" required />
-        </label>
+        <label>金额（元）<input v-model.number="txForm.amount" type="number" step="0.01" min="0.01" required /></label>
         <div class="formRow">
-          <label>
-            下单日期
-            <input v-model="txForm.trade_date" type="date" required />
-          </label>
-          <label>
-            免高额赎回费天数
+          <label>下单日<input v-model="txForm.trade_date" type="date" required /></label>
+          <label>免赎回费天数
             <select v-model.number="txForm.min_hold_days">
-              <option :value="7">7 天（常规 C 类）</option>
-              <option :value="30">30 天（A 类免赎回费）</option>
-              <option :value="0">0 天（场内 ETF）</option>
+              <option :value="7">7天（C类）</option>
+              <option :value="30">30天（A类）</option>
+              <option :value="0">0天（ETF）</option>
             </select>
           </label>
         </div>
         <div class="line">
-          <span>15:00 前下单（T+1 交易日确认）</span>
+          <span>15:00 前下单（T+1确认）</span>
           <van-switch v-model="txForm.before_cutoff" size="22px" />
         </div>
-        <label>
-          手动指定确认日期 <small>留空自动按交易日历推算</small>
-          <input v-model="txForm.confirm_date" type="date" />
-        </label>
-        <label>
-          备注 <small>选填</small>
-          <input v-model="txForm.note" maxlength="200" placeholder="例如：大跌 4% 补 1 层" />
-        </label>
+        <label>确认日 <small>留空自动算</small><input v-model="txForm.confirm_date" type="date" /></label>
+        <label>备注 <small>选填</small><input v-model="txForm.note" maxlength="200" /></label>
         <div class="line">
-          <span>同步自动增减该基金“当前持有金额”</span>
+          <span>自动同步更新当前持有金额</span>
           <van-switch v-model="txForm.update_value" size="22px" />
         </div>
-        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存交易记录' }}</button>
+        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存' }}</button>
       </form>
     </van-popup>
 
-    <!-- 弹窗 2：一键校对支付宝当前市值与累计收益 -->
+    <!-- 弹窗：校对支付宝 -->
     <van-popup
       :show="syncOpen"
       position="bottom"
@@ -899,27 +1038,19 @@ onMounted(() => {
     >
       <form class="sheet" @submit.prevent="saveSync">
         <div class="sectionTitle">
-          <h2>校对支付宝最新持仓</h2>
+          <h2>校对支付宝</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="syncOpen = false">
             <van-icon aria-hidden="true" name="cross" />
           </button>
         </div>
-        <p v-if="syncItemRef" class="meta">
-          {{ syncItemRef.name }} · 核对支付宝里显示的持有金额和累计收益，不会影响已有满 7 天批次记录。
-        </p>
-        <label>
-          当前持有金额（元）
-          <input v-model.number="syncForm.current_value" type="number" step="0.01" min="0" required />
-        </label>
-        <label>
-          累计收益（元，可填负数）
-          <input v-model.number="syncForm.cumulative_profit" type="number" step="0.01" required />
-        </label>
-        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存核对结果' }}</button>
+        <p v-if="syncItemRef" class="meta">{{ syncItemRef.name }}（不影响已有满 7 天批次）</p>
+        <label>当前持有金额（元）<input v-model.number="syncForm.current_value" type="number" step="0.01" min="0" required /></label>
+        <label>累计收益（元，亏损填负数）<input v-model.number="syncForm.cumulative_profit" type="number" step="0.01" required /></label>
+        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存' }}</button>
       </form>
     </van-popup>
 
-    <!-- 弹窗 3：编辑/新增 场外基金 ↔ 场内 ETF 映射 -->
+    <!-- 弹窗：编辑基金映射 -->
     <van-popup
       :show="itemOpen"
       position="bottom"
@@ -930,68 +1061,41 @@ onMounted(() => {
     >
       <form class="sheet" @submit.prevent="saveItem">
         <div class="sectionTitle">
-          <h2>{{ itemEditing ? '编辑基金与 ETF 映射' : '添加基金与 ETF 映射' }}</h2>
+          <h2>{{ itemEditing ? '改基金映射' : '添加基金' }}</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="itemOpen = false">
             <van-icon aria-hidden="true" name="cross" />
           </button>
         </div>
-        <label>
-          基金名称
-          <input v-model="itemForm.name" required maxlength="100" placeholder="例如：易方达国证机器人联接C" />
-        </label>
+        <label>基金名称<input v-model="itemForm.name" required maxlength="100" /></label>
         <div class="formRow">
-          <label>
-            支付宝场外代码 <small>选填</small>
-            <input v-model.trim="itemForm.fund_code" maxlength="20" placeholder="如 018344" />
-          </label>
-          <label>
-            份额类型
+          <label>场外代码 <small>选填</small><input v-model.trim="itemForm.fund_code" maxlength="20" placeholder="018344" /></label>
+          <label>类别
             <select v-model="itemForm.share_class">
-              <option value="C">C 类（通常满 7 天免）</option>
-              <option value="A">A 类（常需满 30 天）</option>
-              <option value="ETF">场内 ETF</option>
+              <option value="C">C类</option>
+              <option value="A">A类</option>
+              <option value="ETF">ETF</option>
               <option value="OTHER">其他</option>
             </select>
           </label>
         </div>
         <div class="formRow">
-          <label>
-            跟踪的场内 ETF 代码 <small>必填</small>
-            <input v-model.trim="itemForm.proxy_etf_code" required placeholder="如 562500.SH / 159530.SZ" />
-          </label>
-          <label>
-            场内 ETF 名称 <small>选填</small>
-            <input v-model="itemForm.proxy_etf_name" maxlength="80" placeholder="如 机器人ETF华夏" />
-          </label>
+          <label>盯盘 ETF 代码<input v-model.trim="itemForm.proxy_etf_code" required placeholder="562500.SH" /></label>
+          <label>ETF 简称 <small>选填</small><input v-model="itemForm.proxy_etf_name" maxlength="80" /></label>
         </div>
         <div class="formRow">
-          <label>
-            默认免手续费天数
-            <input v-model.number="itemForm.default_hold_days" type="number" min="0" max="365" required />
-          </label>
-          <label>
-            所属方向池
+          <label>默认满期天数<input v-model.number="itemForm.default_hold_days" type="number" min="0" max="365" required /></label>
+          <label>所属方向
             <select v-model.number="itemForm.pool_id" required>
               <option v-for="p in data?.pools || []" :key="p.pool.id" :value="p.pool.id">{{ p.pool.name }}</option>
             </select>
           </label>
         </div>
-        <label>
-          备注 <small>选填</small>
-          <textarea v-model="itemForm.notes" rows="2" maxlength="300"></textarea>
-        </label>
-        <div v-if="itemEditing" class="line">
-          <span>启用监控</span>
-          <van-switch v-model="itemForm.enabled" size="22px" />
-        </div>
-        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存基金映射' }}</button>
-        <button v-if="itemEditing" type="button" class="quietBtn wide" @click="removeItem(itemEditing)">
-          删除这只基金
-        </button>
+        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存' }}</button>
+        <button v-if="itemEditing" type="button" class="quietBtn wide" @click="removeItem(itemEditing)">删除基金</button>
       </form>
     </van-popup>
 
-    <!-- 弹窗 4：编辑/新增 方向池预算与参数 -->
+    <!-- 弹窗：调方向参数 -->
     <van-popup
       :show="poolOpen"
       position="bottom"
@@ -1002,64 +1106,29 @@ onMounted(() => {
     >
       <form class="sheet" @submit.prevent="savePool">
         <div class="sectionTitle">
-          <h2>{{ poolEditing ? '调整方向池预算与参数' : '新增方向池' }}</h2>
+          <h2>{{ poolEditing ? '调整方向参数' : '新增方向' }}</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="poolOpen = false">
             <van-icon aria-hidden="true" name="cross" />
           </button>
         </div>
-        <label>
-          方向名称
-          <input v-model="poolForm.name" required maxlength="60" placeholder="例如：机器人方向" />
-        </label>
+        <label>方向名<input v-model="poolForm.name" required maxlength="60" /></label>
         <div class="formRow">
-          <label>
-            总预算 / 满仓金额（元）
-            <input v-model.number="poolForm.total_budget" type="number" step="100" min="100" required />
-          </label>
-          <label>
-            总分层数
-            <input v-model.number="poolForm.total_layers" type="number" min="1" max="100" required />
-          </label>
+          <label>满仓预算（元）<input v-model.number="poolForm.total_budget" type="number" step="100" min="100" required /></label>
+          <label>总层数<input v-model.number="poolForm.total_layers" type="number" min="1" max="100" required /></label>
         </div>
         <div class="formRow">
-          <label>
-            加仓上限（层）
-            <input v-model.number="poolForm.max_buy_layers" type="number" step="0.5" min="1" max="100" required />
-          </label>
-          <label>
-            安全仓保护下限（层）
-            <input v-model.number="poolForm.safe_min_layers" type="number" step="0.5" min="0" max="100" required />
-          </label>
+          <label>加仓上限（层）<input v-model.number="poolForm.max_buy_layers" type="number" step="0.5" min="1" max="100" required /></label>
+          <label>安全仓下限（层）<input v-model.number="poolForm.safe_min_layers" type="number" step="0.5" min="0" max="100" required /></label>
         </div>
         <div class="formRow">
-          <label>
-            日常目标仓位（层）
-            <input v-model.number="poolForm.daily_target_layers" type="number" step="0.5" min="0" max="100" required />
-          </label>
-          <label>
-            保收益清到底仓（层）
-            <input v-model.number="poolForm.base_layers" type="number" step="0.5" min="0" max="100" required />
-          </label>
+          <label>日常仓（层）<input v-model.number="poolForm.daily_target_layers" type="number" step="0.5" min="0" max="100" required /></label>
+          <label>保收益比例<input v-model.number="poolForm.profit_take_ratio" type="number" step="0.01" min="0.05" max="5" required /></label>
         </div>
-        <div class="formRow">
-          <label>
-            保收益触发比例（0.25 = 25%）
-            <input v-model.number="poolForm.profit_take_ratio" type="number" step="0.01" min="0.05" max="5" required />
-          </label>
-          <label>
-            接近预警比例（0.225 = 22.5%）
-            <input v-model.number="poolForm.profit_warn_ratio" type="number" step="0.01" min="0.01" max="5" required />
-          </label>
-        </div>
-        <label>
-          备注 <small>选填</small>
-          <textarea v-model="poolForm.notes" rows="2" maxlength="300"></textarea>
-        </label>
-        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存方向设置' }}</button>
+        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存' }}</button>
       </form>
     </van-popup>
 
-    <!-- 弹窗 5：编辑纪律公告与独立推送时间 -->
+    <!-- 弹窗：提醒与纪律正文设置 -->
     <van-popup
       :show="settingsOpen"
       position="bottom"
@@ -1070,30 +1139,21 @@ onMounted(() => {
     >
       <form class="sheet" @submit.prevent="saveSettings">
         <div class="sectionTitle">
-          <h2>纪律公告与微信提醒设置</h2>
+          <h2>提醒与纪律设置</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="settingsOpen = false">
             <van-icon aria-hidden="true" name="cross" />
           </button>
         </div>
         <div class="line">
-          <span>开启个人基金微信日报</span>
+          <span>开启 14:35 微信提醒</span>
           <van-switch v-model="settingsForm.notifications_enabled" size="22px" />
         </div>
         <div class="formRow">
-          <label>
-            每日提醒时间（上海）
-            <input v-model="settingsForm.report_time" type="time" min="09:30" max="14:58" required />
-          </label>
-          <label>
-            每日推送上限
-            <input v-model.number="settingsForm.daily_limit" type="number" min="1" max="100" required />
-          </label>
+          <label>提醒时间<input v-model="settingsForm.report_time" type="time" min="09:30" max="14:58" required /></label>
+          <label>每日上限<input v-model.number="settingsForm.daily_limit" type="number" min="1" max="100" required /></label>
         </div>
-        <label>
-          77 交易纪律公告正文（可随时自由修改）
-          <textarea v-model="settingsForm.discipline_notice" rows="10" required></textarea>
-        </label>
-        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存公告与设置' }}</button>
+        <label>纪律备忘全文<textarea v-model="settingsForm.discipline_notice" rows="8" required></textarea></label>
+        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存' }}</button>
       </form>
     </van-popup>
   </section>

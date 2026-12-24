@@ -87,9 +87,28 @@ class FundService:
                 max_instances=1,
                 misfire_grace_time=600,
             )
+            self.scheduler.add_job(
+                self.scheduled_close_refresh,
+                "cron",
+                id="fund_close_snapshot",
+                day_of_week="mon-fri",
+                hour="15",
+                minute="5",
+                coalesce=True,
+                max_instances=1,
+                misfire_grace_time=900,
+            )
             self.scheduler.start()
             # Catch up if the service starts right after 14:35 on a trading day (before 14:58).
             self.scheduled_tick()
+
+    def scheduled_close_refresh(self) -> dict | None:
+        """Refresh closing ETF prices right after 15:00 (no extra WeChat push)."""
+        now = self.clock().astimezone(SHANGHAI)
+        is_trading, _covered = is_cn_trading_day(now.date())
+        if not is_trading:
+            return None
+        return self.refresh_quotes()
 
     def stop(self) -> None:
         if self.scheduler and self.scheduler.running:
@@ -305,6 +324,15 @@ class FundService:
             latest_delivery = session.scalar(select(FundDelivery).order_by(FundDelivery.id.desc()).limit(1))
             quota = fund_notification_quota(session, now)
             is_open, calendar_covered = is_cn_trading_day(now.date())
+            now_min = now.hour * 60 + now.minute
+            if not is_open:
+                market_phase = "HOLIDAY"
+            elif now_min < 9 * 60 + 30:
+                market_phase = "PRE_OPEN"
+            elif now_min < 15 * 60:
+                market_phase = "TRADING"
+            else:
+                market_phase = "CLOSED"
 
             enabled = [p for p in pools if p["pool"]["enabled"]]
             summary = {
@@ -322,6 +350,7 @@ class FundService:
                 "as_of": now.isoformat(timespec="seconds"),
                 "trade_date": now.date().isoformat(),
                 "is_trading_day": is_open,
+                "market_phase": market_phase,
                 "calendar_covered": calendar_covered,
                 "summary": summary,
                 "pools": pools,

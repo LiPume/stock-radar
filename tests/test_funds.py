@@ -354,6 +354,14 @@ class FundQuotesAndIsolationTest(unittest.TestCase):
             self.assertIn("159852.SZ", body)
             # Default positions are all <= 2 layers (robot=2.0, hstech=0.25, software=0.5), so safe-position guard applies!
             self.assertIn("安心睡觉", title)
+            self.assertEqual(svc.dashboard()["market_phase"], "TRADING")
+
+            # After 15:00 close refresh updates quotes cleanly without sending an extra WeChat push
+            clock_time = datetime(2026, 12, 24, 15, 5, tzinfo=SHANGHAI)
+            closed_dash = svc.scheduled_close_refresh()
+            self.assertIsNotNone(closed_dash)
+            self.assertEqual(closed_dash["market_phase"], "CLOSED")
+            self.assertEqual(len(sent), 1)
         finally:
             svc.stop()
 
