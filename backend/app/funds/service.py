@@ -36,11 +36,14 @@ from .db import (
 )
 from .engine import (
     PoolConfig,
+    _resolve_item_quote,
     compute_fifo_remainings,
+    current_or_prev_trading_day,
     estimate_confirm_date,
     evaluate_pool,
     is_cn_trading_day,
     normalize_rules,
+    prev_trading_day,
 )
 from .notifications import (
     FUND_SITE,
@@ -734,6 +737,82 @@ class FundService:
                         if q and q.get("name") and not item.proxy_etf_name:
                             item.proxy_etf_name = q["name"]
 
+            # Step 5: Automatically compound verified final quotes into anchored (calibrated) items
+            self._settle_eligible_items(local_now, [it.id for it in items])
+
+    def _settle_eligible_items(self, now: datetime, item_ids: list[int] | None = None) -> int:
+        """Idempotently roll verified final daily returns into calibrated items' current_value & cumulative_profit.
+
+        Only settles items that have an explicit `settled_date` anchor (set via calibration or new item creation)
+        and strictly skips intraday estimates, ensuring every new trading day compounds on the previous day's
+        exact closing value without ever double-counting.
+        """
+        local_now = now.astimezone(SHANGHAI)
+        today_str = local_now.date().isoformat()
+        now_min = local_now.hour * 60 + local_now.minute
+        prefer_hk = now_min >= 15 * 60
+        settled_count = 0
+
+        with self.db.sessions.begin() as session:
+            quotes = self._load_quotes_map(session)
+            stmt = select(FundItem).where(FundItem.enabled.is_(True), FundItem.settled_date.is_not(None))
+            if item_ids is not None:
+                if not item_ids:
+                    return 0
+                stmt = stmt.where(FundItem.id.in_(item_ids))
+            candidates = session.scalars(stmt).all()
+            if not candidates:
+                return 0
+
+            cand_ids = [c.id for c in candidates]
+            txs = session.scalars(
+                select(FundTransaction).where(
+                    FundTransaction.fund_item_id.in_(cand_ids),
+                    FundTransaction.direction == "BUY",
+                )
+            ).all()
+            txs_by_item: dict[int, list[FundTransaction]] = {}
+            for tx in txs:
+                txs_by_item.setdefault(tx.fund_item_id, []).append(tx)
+
+            stamp = local_now.isoformat(timespec="seconds")
+            for item in candidates:
+                if not item.settled_date:
+                    continue
+                quote = _resolve_item_quote(item, quotes, prefer_hk_index=prefer_hk)
+                if not quote or quote.get("error") is not None or quote.get("change_pct") is None:
+                    continue
+                qdate = quote.get("quote_date")
+                if not qdate or item.settled_date >= qdate:
+                    continue
+
+                atype = (item.asset_type or "OFF_FUND").upper()
+                qkind = (quote.get("quote_kind") or "MARKET").upper()
+                is_final = False
+                if atype == "OFF_FUND":
+                    is_final = qkind == "OFFICIAL_NAV" and qdate <= today_str
+                elif atype == "HK_STOCK":
+                    is_final = qkind == "MARKET" and (qdate < today_str or now_min >= 16 * 60)
+                else:
+                    is_final = qkind == "MARKET" and (qdate < today_str or now_min >= 15 * 60)
+                if not is_final:
+                    continue
+
+                pending_buy = 0.0
+                if atype == "OFF_FUND":
+                    for tx in txs_by_item.get(item.id, []):
+                        if tx.trade_date >= qdate and tx.confirm_date > qdate:
+                            pending_buy += max(0.0, float(tx.amount))
+
+                earning_base = max(0.0, float(item.current_value) - pending_buy)
+                gain = round(earning_base * float(quote["change_pct"]) / 100.0, 2)
+                item.current_value = round(max(0.0, float(item.current_value) + gain), 2)
+                item.cumulative_profit = round(float(item.cumulative_profit) + gain, 2)
+                item.settled_date = qdate
+                item.updated_at = stamp
+                settled_count += 1
+        return settled_count
+
     def scheduled_tick(self) -> dict | None:
         """Multi-user shared-quote scheduler: one shared fetch, independent per-user reports."""
         now = self.clock().astimezone(SHANGHAI)
@@ -1331,19 +1410,70 @@ class FundService:
             return True
 
     def sync_item_position(
-        self, item_id: int, current_value: float, cumulative_profit: float, *, user_id: int | None = None
+        self,
+        item_id: int,
+        current_value: float,
+        cumulative_profit: float,
+        *,
+        aligned_to_today: bool | None = None,
+        settled_date: str | None = None,
+        user_id: int | None = None,
     ) -> dict | None:
         uid = user_id if user_id is not None else self.get_owner_id()
-        now = self.clock().astimezone(SHANGHAI).isoformat(timespec="seconds")
+        now_dt = self.clock().astimezone(SHANGHAI)
+        now = now_dt.isoformat(timespec="seconds")
+        target_settled: str | None = None
+        if settled_date:
+            target_settled = date.fromisoformat(settled_date).isoformat()
+        elif aligned_to_today is True:
+            target_settled = current_or_prev_trading_day(now_dt.date()).isoformat()
+        elif aligned_to_today is False:
+            target_settled = prev_trading_day(current_or_prev_trading_day(now_dt.date())).isoformat()
+
         with self.db.sessions.begin() as session:
             item = self._get_owned_item(session, item_id, uid)
             if item is None:
                 return None
             item.current_value = round(max(0.0, float(current_value)), 2)
             item.cumulative_profit = round(float(cumulative_profit), 2)
+            if target_settled is not None:
+                item.settled_date = target_settled
             item.synced_at = now
             item.updated_at = now
             return self._row_dict(item)
+
+    def calibrate_positions(
+        self,
+        entries: list[dict],
+        *,
+        aligned_to_today: bool = True,
+        settled_date: str | None = None,
+        user_id: int | None = None,
+    ) -> dict:
+        """Atomically align multiple holdings to the user's broker/Alipay numbers on a specific day."""
+        uid = user_id if user_id is not None else self.get_owner_id()
+        now_dt = self.clock().astimezone(SHANGHAI)
+        now = now_dt.isoformat(timespec="seconds")
+        if settled_date:
+            anchor = date.fromisoformat(settled_date).isoformat()
+        elif aligned_to_today:
+            anchor = current_or_prev_trading_day(now_dt.date()).isoformat()
+        else:
+            anchor = prev_trading_day(current_or_prev_trading_day(now_dt.date())).isoformat()
+
+        updated = 0
+        with self.db.sessions.begin() as session:
+            for row in entries:
+                item = self._get_owned_item(session, int(row["item_id"]), uid)
+                if item is None:
+                    continue
+                item.current_value = round(max(0.0, float(row["current_value"])), 2)
+                item.cumulative_profit = round(float(row["cumulative_profit"]), 2)
+                item.settled_date = anchor
+                item.synced_at = now
+                item.updated_at = now
+                updated += 1
+        return {"updated": updated, "settled_date": anchor, "dashboard": self.dashboard(user_id=uid)}
 
     def _recompute_item_lots(self, session, item_id: int) -> None:
         txs = session.scalars(

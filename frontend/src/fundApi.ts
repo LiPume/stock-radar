@@ -114,9 +114,12 @@ export interface FundItemView {
   proxy_etf_name: string
   default_hold_days: number
   current_value: number
+  est_current_value?: number
   cumulative_profit: number
   est_today_profit: number
   est_cumulative_profit: number
+  settled_date?: string | null
+  settled_today?: boolean
   eligible_sell_amount: number
   locked_amount: number
   eligible_lots_principal: number
@@ -332,8 +335,15 @@ export const fundApi = {
   createItem: (body: Record<string, unknown>) => api('/funds/items', 'POST', body),
   patchItem: (id: number, body: Record<string, unknown>) => api(`/funds/items/${id}`, 'PATCH', body),
   deleteItem: (id: number) => api(`/funds/items/${id}`, 'DELETE'),
-  syncItem: (id: number, body: { current_value: number; cumulative_profit: number }) =>
-    api(`/funds/items/${id}/sync`, 'POST', body),
+  syncItem: (
+    id: number,
+    body: { current_value: number; cumulative_profit: number; aligned_to_today?: boolean; settled_date?: string },
+  ) => api(`/funds/items/${id}/sync`, 'POST', body),
+  calibratePositions: (body: {
+    aligned_to_today: boolean
+    settled_date?: string
+    items: { item_id: number; current_value: number; cumulative_profit: number }[]
+  }) => api<{ updated: number; settled_date: string; dashboard: FundDashboardData }>('/funds/positions/calibrate', 'POST', body),
   addTx: (itemId: number, body: Record<string, unknown>) => api(`/funds/items/${itemId}/transactions`, 'POST', body),
   patchTx: (txId: number, body: Record<string, unknown>) => api(`/funds/transactions/${txId}`, 'PATCH', body),
   deleteTx: (txId: number, adjustValue = false) =>

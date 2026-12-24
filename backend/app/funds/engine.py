@@ -37,6 +37,20 @@ def current_or_next_trading_day(day: date) -> date:
     return cursor
 
 
+def current_or_prev_trading_day(day: date) -> date:
+    cursor = day
+    while not is_cn_trading_day(cursor)[0]:
+        cursor -= timedelta(days=1)
+    return cursor
+
+
+def prev_trading_day(day: date) -> date:
+    cursor = day - timedelta(days=1)
+    while not is_cn_trading_day(cursor)[0]:
+        cursor -= timedelta(days=1)
+    return cursor
+
+
 def advance_trading_days(day: date, count: int) -> date:
     cursor = day
     for _ in range(max(0, int(count))):
@@ -333,8 +347,33 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
         quote and quote.get("error") is None and quote.get("change_pct") is not None and quote.get("price") is not None
     )
     change_pct = float(quote["change_pct"]) if quote_ok else None
-    est_today_profit = _round2(current_value * change_pct / 100.0) if (quote_ok and change_pct is not None) else 0.0
-    est_cumulative_profit = _round2(cumulative_profit + est_today_profit)
+    settled_date = getattr(item, "settled_date", None) or None
+    qdate = (quote.get("quote_date") if quote else None) or as_of.isoformat()
+    settled_for_quote = bool(settled_date and qdate and settled_date >= qdate)
+
+    # Off-exchange fund shares bought TODAY haven't priced yet and don't earn today's return.
+    today_pending_buy = 0.0
+    if asset_type == "OFF_FUND":
+        for tx in tx_list:
+            if tx.direction == "BUY" and tx.trade_date >= qdate and tx.confirm_date > qdate:
+                today_pending_buy += max(0.0, float(tx.amount))
+
+    if quote_ok and change_pct is not None:
+        if settled_for_quote:
+            settled_end = max(0.0, current_value - today_pending_buy)
+            factor = 1.0 + change_pct / 100.0
+            est_today_profit = _round2(settled_end - settled_end / factor) if factor > 0.01 else 0.0
+            est_cumulative_profit = cumulative_profit
+            est_current_value = current_value
+        else:
+            earning_base = max(0.0, current_value - today_pending_buy)
+            est_today_profit = _round2(earning_base * change_pct / 100.0)
+            est_cumulative_profit = _round2(cumulative_profit + est_today_profit)
+            est_current_value = _round2(max(0.0, current_value + est_today_profit))
+    else:
+        est_today_profit = 0.0
+        est_cumulative_profit = cumulative_profit
+        est_current_value = current_value
 
     locked_lots.sort(key=lambda x: (x["days_remaining"], x["eligible_sell_date"]))
     next_unlock = locked_lots[0] if locked_lots else None
@@ -358,9 +397,12 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
         or item.name,
         "default_hold_days": int(item.default_hold_days) if item.default_hold_days is not None else 7,
         "current_value": current_value,
+        "est_current_value": est_current_value,
         "cumulative_profit": cumulative_profit,
         "est_today_profit": est_today_profit,
         "est_cumulative_profit": est_cumulative_profit,
+        "settled_date": settled_date,
+        "settled_today": settled_for_quote,
         "eligible_sell_amount": eligible_sell_amount,
         "locked_amount": locked_amount,
         "eligible_lots_principal": _round2(raw_eligible),

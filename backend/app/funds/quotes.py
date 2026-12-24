@@ -524,8 +524,11 @@ def fetch_official_fund_nav(fund_code: str, now: datetime | None = None) -> dict
             unit_nav = _finite(latest.get("DWJZ"))
             prev_nav = _finite(rows[1].get("DWJZ")) if len(rows) > 1 else None
             chg = _finite(latest.get("JZZZL"))
-            if chg is None and unit_nav and prev_nav and prev_nav > 0:
-                chg = (unit_nav - prev_nav) / prev_nav * 100.0
+            has_div = bool(str(latest.get("FHSP") or "").strip() or str(latest.get("FHFCZ") or "").strip())
+            if unit_nav and prev_nav and prev_nav > 0:
+                exact_chg = (unit_nav - prev_nav) / prev_nav * 100.0
+                if chg is None or (not has_div and abs(exact_chg - chg) < 0.02):
+                    chg = exact_chg
             if nav_date and unit_nav and unit_nav > 0 and chg is not None:
                 return {
                     "fund_code": code,

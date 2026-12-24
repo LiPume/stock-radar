@@ -61,7 +61,13 @@ const txForm = reactive({
 
 const syncOpen = ref(false)
 const syncItemRef = ref<FundItemView | null>(null)
-const syncForm = reactive({ current_value: 0, cumulative_profit: 0 })
+const syncForm = reactive({ current_value: 0, cumulative_profit: 0, aligned_to_today: true })
+
+const calibrateOpen = ref(false)
+const calibrateAlignedToday = ref(true)
+const calibrateRows = ref<
+  { item_id: number; pool_name: string; name: string; code: string; settled_date: string | null; current_value: number; cumulative_profit: number }[]
+>([])
 
 const itemOpen = ref(false)
 const itemEditing = ref<FundItemView | null>(null)
@@ -586,11 +592,12 @@ async function removeTx(tx: FundTx) {
   }
 }
 
-// Sync modal
+// Sync single item & batch calibrate all positions
 function openSync(item: FundItemView) {
   syncItemRef.value = item
   syncForm.current_value = item.current_value
   syncForm.cumulative_profit = item.cumulative_profit
+  syncForm.aligned_to_today = isClosed.value || hasTodayOfficialNav.value || Boolean(item.settled_today)
   syncOpen.value = true
 }
 
@@ -602,10 +609,56 @@ async function saveSync() {
     await fundApi.syncItem(syncItemRef.value.id, {
       current_value: syncForm.current_value,
       cumulative_profit: syncForm.cumulative_profit,
+      aligned_to_today: syncForm.aligned_to_today,
     })
     syncOpen.value = false
-    note.value = '已校对支付宝持仓'
+    note.value = syncForm.aligned_to_today ? '已对齐今日持仓，次日起自动复利滚算' : '已按昨日基数校对持仓'
     await load(false)
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+
+function openCalibrate() {
+  if (!data.value) return
+  const rows: typeof calibrateRows.value = []
+  for (const p of data.value.pools) {
+    for (const it of p.items) {
+      if (!it.enabled) continue
+      rows.push({
+        item_id: it.id,
+        pool_name: poolShortName(p.pool.name),
+        name: it.name,
+        code: it.fund_code || it.proxy_etf_code.split('.')[0],
+        settled_date: it.settled_date ?? null,
+        current_value: it.current_value,
+        cumulative_profit: it.cumulative_profit,
+      })
+    }
+  }
+  calibrateRows.value = rows
+  calibrateAlignedToday.value = isClosed.value || hasTodayOfficialNav.value
+  calibrateOpen.value = true
+}
+
+async function saveCalibrate() {
+  if (busy.value || !calibrateRows.value.length) return
+  busy.value = true
+  error.value = ''
+  try {
+    const res = await fundApi.calibratePositions({
+      aligned_to_today: calibrateAlignedToday.value,
+      items: calibrateRows.value.map((r) => ({
+        item_id: r.item_id,
+        current_value: Number(r.current_value) || 0,
+        cumulative_profit: Number(r.cumulative_profit) || 0,
+      })),
+    })
+    data.value = res.dashboard
+    calibrateOpen.value = false
+    note.value = `已对齐 ${res.updated} 只标的至 ${res.settled_date.slice(5)}，次日起自动复利滚算`
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -1249,6 +1302,7 @@ onMounted(() => {
           {{ data.status.sendkey_configured ? `${data.settings.report_time} 微信 · ${data.status.quota.used}/${data.status.quota.limit}` : '未绑微信 · 点设置' }}
         </span>
         <div class="fd-footerBtns">
+          <button @click="openCalibrate">校准</button>
           <button :disabled="sending" @click="sendNowReport">{{ sending ? '发送中' : '发日报' }}</button>
           <button @click="openHistory">历史</button>
           <button @click="openSettings">设置</button>
@@ -1426,26 +1480,88 @@ onMounted(() => {
       </form>
     </van-popup>
 
-    <!-- 弹窗：校对支付宝 -->
+    <!-- 弹窗：单只校对支付宝/券商持仓 -->
     <van-popup
       :show="syncOpen"
       position="bottom"
       round
       safe-area-inset-bottom
-      :style="{ maxHeight: '85dvh' }"
+      :style="{ maxHeight: '88dvh' }"
       @click-overlay="!busy && (syncOpen = false)"
     >
       <form class="sheet" @submit.prevent="saveSync">
         <div class="sectionTitle">
-          <h2>校对支付宝</h2>
+          <h2>校准单只持仓</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="syncOpen = false">
             <van-icon aria-hidden="true" name="cross" />
           </button>
         </div>
-        <p v-if="syncItemRef" class="meta">{{ syncItemRef.name }}（不影响已有满 7 天批次）</p>
+        <p v-if="syncItemRef" class="meta">
+          {{ syncItemRef.name }}<template v-if="syncItemRef.settled_date"> · 已对齐 {{ syncItemRef.settled_date.slice(5) }}</template>（不影响已有满 7 天批次）
+        </p>
         <label>当前持有金额（元）<input v-model.number="syncForm.current_value" type="number" step="0.01" min="0" required /></label>
-        <label>累计收益（元，亏损填负数）<input v-model.number="syncForm.cumulative_profit" type="number" step="0.01" required /></label>
-        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存' }}</button>
+        <label>持有收益 / 累计盈亏（元，亏损填负数）<input v-model.number="syncForm.cumulative_profit" type="number" step="0.01" required /></label>
+        <div class="fd-alignBox">
+          <div class="line">
+            <span>这组数字已包含今日收益</span>
+            <van-switch v-model="syncForm.aligned_to_today" size="22px" />
+          </div>
+          <p class="fd-alignTip">
+            {{
+              syncForm.aligned_to_today
+                ? '对齐到今日：今天不再重复叠加涨跌，次日起自动在此最新市值上复利计算。'
+                : '按昨日收盘基数：今天盘中/收盘涨跌将直接叠加在这组金额上方。'
+            }}
+          </p>
+        </div>
+        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存并对齐' }}</button>
+      </form>
+    </van-popup>
+
+    <!-- 弹窗：一键批量校准全部持仓与收益 -->
+    <van-popup
+      :show="calibrateOpen"
+      position="bottom"
+      round
+      safe-area-inset-bottom
+      :style="{ maxHeight: '92dvh' }"
+      @click-overlay="!busy && (calibrateOpen = false)"
+    >
+      <form class="sheet" @submit.prevent="saveCalibrate">
+        <div class="sectionTitle">
+          <h2>一键校准持仓与收益</h2>
+          <button type="button" class="iconBtn" aria-label="关闭" @click="calibrateOpen = false">
+            <van-icon aria-hidden="true" name="cross" />
+          </button>
+        </div>
+        <div class="fd-alignBox">
+          <div class="line">
+            <span>支付宝/券商数字已含今日收益</span>
+            <van-switch v-model="calibrateAlignedToday" size="22px" />
+          </div>
+          <p class="fd-alignTip">
+            {{
+              calibrateAlignedToday
+                ? '晚间净值更新后开启：今日不重复叠加，明天起自动按每日正式净值/收盘价在最新市值上复利滚算。'
+                : '盘中未更新今日收益时关闭：按昨日收盘基数记录，今天涨跌将自动叠加上去。'
+            }}
+          </p>
+        </div>
+
+        <p v-if="!calibrateRows.length" class="meta">暂无可校准的持仓标的</p>
+        <div v-else class="fd-calList">
+          <div v-for="row in calibrateRows" :key="row.item_id" class="fd-calRow">
+            <div class="fd-calHead">
+              <strong>{{ row.name }}</strong>
+              <span>{{ row.pool_name }} · {{ row.code }}<template v-if="row.settled_date"> · 齐{{ row.settled_date.slice(5) }}</template></span>
+            </div>
+            <div class="formRow">
+              <label>持有金额（元）<input v-model.number="row.current_value" type="number" step="0.01" min="0" required /></label>
+              <label>持有收益（元）<input v-model.number="row.cumulative_profit" type="number" step="0.01" required /></label>
+            </div>
+          </div>
+        </div>
+        <button class="primary wide" :disabled="busy || !calibrateRows.length">{{ busy ? '保存中…' : '保存并全部对齐' }}</button>
       </form>
     </van-popup>
 

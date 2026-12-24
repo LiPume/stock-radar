@@ -886,6 +886,108 @@ class FundApiIsolationTest(unittest.TestCase):
             finally:
                 svc.stop()
 
+    def test_calibration_alignment_zero_double_count_and_daily_compounding(self):
+        # Reproduce exact 018344 Alipay numbers: 2026-12-24 official NAV 1.0752 -> 1.1248 (+4.6131%)
+        day_state = {
+            "now": datetime(2026, 12, 24, 23, 15, tzinfo=SHANGHAI),
+            "nav": {"fund_code": "018344", "nav_date": "2026-12-24", "unit_nav": 1.1248, "prev_nav": 1.0752, "change_pct": 4.6131, "provider": "eastmoney-nav"},
+            "mkt": {"562500.SH": _quote("562500.SH", 0.922, 5.25)},
+        }
+        holdings_018344 = {
+            "fund_code": "018344",
+            "total_fund_ratio_pct": 90.95,
+            "holdings": [{"code": "562500.SH", "name": "华夏机器人ETF", "ratio": 90.95, "kind": "fund"}],
+        }
+        svc = FundService(
+            FundDB("sqlite:///:memory:"),
+            nav_fetcher=lambda code, _now: day_state["nav"] if code == "018344" else None,
+            holdings_fetcher=lambda code, _now: holdings_018344 if code == "018344" else None,
+            clock=lambda: day_state["now"],
+            scheduler_enabled=False,
+        )
+        with patch.object(
+            svc,
+            "quote_fetcher",
+            side_effect=lambda syms, _now: {s: day_state["mkt"].get(s, _quote(s, 1.0, 0.0)) for s in syms},
+        ):
+            svc._uses_custom_quote_fetcher = False
+            svc.start()
+            try:
+                hx_id = svc.dashboard()["pools"][0]["items"][0]["id"]
+                svc.refresh_quotes(force=True)
+
+                # Step 1: Tonight (2026-12-24 23:15), user calibrates to Alipay (808.38 / +8.38, aligned_to_today=True)
+                cal = svc.calibrate_positions(
+                    [{"item_id": hx_id, "current_value": 808.38, "cumulative_profit": 8.38}],
+                    aligned_to_today=True,
+                )
+                self.assertEqual(cal["settled_date"], "2026-12-24")
+                hx_tonight = cal["dashboard"]["pools"][0]["items"][0]
+                self.assertTrue(hx_tonight["settled_today"])
+                # Back-calculated today profit matches Alipay exact penny (+35.65) and cumulative does NOT double-count!
+                self.assertEqual(hx_tonight["est_today_profit"], 35.65)
+                self.assertEqual(hx_tonight["est_cumulative_profit"], 8.38)
+
+                # Step 2: Tomorrow intraday (2026-12-25 14:35), ETF rises +2.199% -> holdings est = +2.00%
+                day_state["now"] = datetime(2026, 12, 25, 14, 35, tzinfo=SHANGHAI)
+                day_state["mkt"] = {
+                    "562500.SH": {**_quote("562500.SH", 0.942, 2.199), "quote_date": "2026-12-25"}
+                }
+                # User also buys +400 on 2026-12-25 (confirms 12-28): must NOT earn 12-25's return!
+                svc.add_transaction(hx_id, {"direction": "BUY", "trade_date": "2026-12-25", "amount": 400.0})
+                dash_d2_intraday = svc.refresh_quotes(force=True)
+                hx_d2_mid = dash_d2_intraday["pools"][0]["items"][0]
+                self.assertFalse(hx_d2_mid["settled_today"])
+                self.assertEqual(hx_d2_mid["current_value"], 1208.38)  # 808.38 + 400 buy
+                # Earning base is 808.38 (excludes today's 400 buy): 808.38 * 2.00% = +16.17
+                self.assertAlmostEqual(hx_d2_mid["est_today_profit"], 16.17, delta=0.05)
+                self.assertAlmostEqual(hx_d2_mid["est_cumulative_profit"], 8.38 + hx_d2_mid["est_today_profit"], places=2)
+
+                # Step 3: Tomorrow evening (2026-12-25 21:35), Official NAV publishes (+2.00%) -> auto-compounds!
+                day_state["now"] = datetime(2026, 12, 25, 21, 35, tzinfo=SHANGHAI)
+                day_state["nav"] = {
+                    "fund_code": "018344",
+                    "nav_date": "2026-12-25",
+                    "unit_nav": 1.1473,
+                    "prev_nav": 1.1248,
+                    "change_pct": 2.0,
+                    "provider": "eastmoney-nav",
+                }
+                dash_d2_night = svc.scheduled_official_nav_refresh()
+                hx_d2_end = dash_d2_night["pools"][0]["items"][0]
+                self.assertEqual(hx_d2_end["settled_date"], "2026-12-25")
+                self.assertTrue(hx_d2_end["settled_today"])
+                # 808.38 * 2% = +16.17 -> current_value = 1208.38 + 16.17 = 1224.55; cumulative = 8.38 + 16.17 = 24.55
+                self.assertEqual(hx_d2_end["current_value"], 1224.55)
+                self.assertEqual(hx_d2_end["cumulative_profit"], 24.55)
+                self.assertEqual(hx_d2_end["est_cumulative_profit"], 24.55)
+
+                # Idempotency: running 22:35 refresh a second time MUST NOT compound twice!
+                day_state["now"] = datetime(2026, 12, 25, 22, 35, tzinfo=SHANGHAI)
+                dash_d2_again = svc.scheduled_official_nav_refresh()
+                self.assertEqual(dash_d2_again["pools"][0]["items"][0]["current_value"], 1224.55)
+                self.assertEqual(dash_d2_again["pools"][0]["items"][0]["cumulative_profit"], 24.55)
+
+                # Step 4: Next trading day Monday 2026-12-28 (+1.00% official NAV):
+                # Now BOTH previous 824.55 AND 12-25's 400 buy (confirmed 12-28) earn +1.00% on 1224.55!
+                day_state["now"] = datetime(2026, 12, 28, 21, 35, tzinfo=SHANGHAI)
+                day_state["nav"] = {
+                    "fund_code": "018344",
+                    "nav_date": "2026-12-28",
+                    "unit_nav": 1.1588,
+                    "prev_nav": 1.1473,
+                    "change_pct": 1.0,
+                    "provider": "eastmoney-nav",
+                }
+                dash_d3 = svc.scheduled_official_nav_refresh()
+                hx_d3 = dash_d3["pools"][0]["items"][0]
+                self.assertEqual(hx_d3["settled_date"], "2026-12-28")
+                # 1224.55 * 1% = +12.25 -> 1236.80, cumulative = 24.55 + 12.25 = 36.80!
+                self.assertEqual(hx_d3["current_value"], 1236.80)
+                self.assertEqual(hx_d3["cumulative_profit"], 36.80)
+            finally:
+                svc.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

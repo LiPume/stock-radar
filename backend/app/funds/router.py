@@ -111,6 +111,20 @@ class FundItemPatch(FundPayload):
 class FundPositionSync(FundPayload):
     current_value: float = Field(ge=0, le=10_000_000)
     cumulative_profit: float = Field(ge=-10_000_000, le=10_000_000)
+    aligned_to_today: bool | None = None
+    settled_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+
+
+class BatchCalibrateItem(FundPayload):
+    item_id: int = Field(ge=1)
+    current_value: float = Field(ge=0, le=10_000_000)
+    cumulative_profit: float = Field(ge=-10_000_000, le=10_000_000)
+
+
+class BatchCalibrateInput(FundPayload):
+    aligned_to_today: bool = True
+    settled_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    items: list[BatchCalibrateItem] = Field(min_length=1, max_length=100)
 
 
 class TransactionCreate(FundPayload):
@@ -365,10 +379,34 @@ def create_fund_router(require_fund_user, envelope) -> APIRouter:
         payload: FundPositionSync,
         user_id: int = Depends(require_fund_user),
     ):
-        row = svc(request).sync_item_position(item_id, payload.current_value, payload.cumulative_profit, user_id=user_id)
+        row = svc(request).sync_item_position(
+            item_id,
+            payload.current_value,
+            payload.cumulative_profit,
+            aligned_to_today=payload.aligned_to_today,
+            settled_date=payload.settled_date,
+            user_id=user_id,
+        )
         if row is None:
             raise HTTPException(404, "未找到该基金记录")
         return envelope(request, row)
+
+    @authed.post("/positions/calibrate")
+    def calibrate_positions(
+        request: Request,
+        payload: BatchCalibrateInput,
+        user_id: int = Depends(require_fund_user),
+    ):
+        try:
+            res = svc(request).calibrate_positions(
+                [it.model_dump() for it in payload.items],
+                aligned_to_today=payload.aligned_to_today,
+                settled_date=payload.settled_date,
+                user_id=user_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return envelope(request, res)
 
     @authed.post("/items/{item_id}/transactions", status_code=201)
     def add_transaction(

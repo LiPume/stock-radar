@@ -2099,3 +2099,48 @@ label small {
 .dangerLink {
   color: #dc2626;
 }
+.fd-alignBox {
+  background: #f0f9ff;
+  border: 1px solid #bae6fd;
+  border-radius: 11px;
+  padding: 9px 11px;
+  margin-bottom: 12px;
+}
+.fd-alignBox .line {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.fd-alignTip {
+  margin: 5px 0 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #0369a1;
+}
+.fd-calList {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.fd-calRow {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 11px;
+  padding: 9px 11px 4px;
+}
+.fd-calHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.fd-calHead strong {
+  font-size: 13px;
+  color: #0f172a;
+}
+.fd-calHead span {
+  font-size: 11px;
+  color: #64748b;
+  white-space: nowrap;
+}
