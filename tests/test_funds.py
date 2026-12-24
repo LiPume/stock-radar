@@ -927,6 +927,9 @@ class FundApiIsolationTest(unittest.TestCase):
                 # Back-calculated today profit matches Alipay exact penny (+35.65) and cumulative does NOT double-count!
                 self.assertEqual(hx_tonight["est_today_profit"], 35.65)
                 self.assertEqual(hx_tonight["est_cumulative_profit"], 8.38)
+                # Pool-level AND dashboard summary-level cumulative profit MUST ALSO NOT double-count!
+                self.assertEqual(cal["dashboard"]["pools"][0]["metrics"]["est_cumulative_profit"], 8.38)
+                self.assertEqual(cal["dashboard"]["summary"]["total_est_cumulative_profit"], 8.38)
 
                 # Step 2: Tomorrow intraday (2026-12-25 14:35), ETF rises +2.199% -> holdings est = +2.00%
                 day_state["now"] = datetime(2026, 12, 25, 14, 35, tzinfo=SHANGHAI)

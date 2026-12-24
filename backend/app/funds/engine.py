@@ -505,7 +505,7 @@ def evaluate_pool(
     locked_amount = _round2(sum(i["locked_amount"] for i in active_items))
     cumulative_profit = _round2(sum(i["cumulative_profit"] for i in active_items))
     est_today_profit = _round2(sum(i["est_today_profit"] for i in active_items))
-    est_cumulative_profit = _round2(cumulative_profit + est_today_profit)
+    est_cumulative_profit = _round2(sum(i["est_cumulative_profit"] for i in active_items))
 
     profit_target = _round2(pool.total_budget * pool.profit_take_ratio)
     profit_warn = _round2(pool.total_budget * pool.profit_warn_ratio)
