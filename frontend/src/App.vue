@@ -36,7 +36,9 @@ const transitionLabels: Record<DetailTransition['stage'], string> = {
   PROVISIONAL: '盘中暂定', CLEARED: '盘中信号解除', CONFIRMED: '收盘确认',
 }
 const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
+const FundDashboard = defineAsyncComponent(() => import('./FundDashboard.vue'))
 const signed = ref(false),
+  stockSynced = ref(false),
   sessionMessage = ref(''),
   error = ref(''),
   note = ref('')
@@ -114,6 +116,7 @@ function routeChange() {
 }
 function logout(message = '') {
   signed.value = false
+  stockSynced.value = false
   epoch++
   syncVersion++
   detailVersion++
@@ -151,6 +154,7 @@ async function sync() {
       api<Settings>('/settings'),
     ])
     if (!signed.value || version !== syncVersion) return
+    stockSynced.value = true
     historyRevision.value++
     holdings.value = h
     signals.value = s
@@ -173,7 +177,7 @@ async function sync() {
 async function enter() {
   signed.value = true
   sessionMessage.value = ''
-  await sync()
+  if (route.value !== '/fund') await sync()
 }
 function edit(h: Holding | null) {
   editing.value = h
@@ -232,6 +236,7 @@ async function loadDetail() {
 }
 watch(detail, loadDetail)
 watch(route, (path) => {
+  if (signed.value && path !== '/fund' && !stockSynced.value) void sync()
   if (path === '/settings' && settings.value) settingsDraft.value = { ...settings.value }
 })
 async function monitor(id: number) {
@@ -617,10 +622,19 @@ onBeforeUnmount(() => {
             <p v-if="health.latest_delivery" class="meta">
               {{ timeText(health.latest_delivery.created_at) }} {{ reasonText(health.latest_delivery.reason) }}
             </p>
+            <div class="line">
+              <span>个人基金（77 纪律）</span>
+              <a class="linkBtn" href="#/fund">进入基金页 <van-icon aria-hidden="true" name="arrow" /></a>
+            </div>
           </aside>
         </div>
         <VersionStatus :backend="health?.version" />
       </template>
+
+      <template v-else-if="route === '/fund'">
+        <fund-dashboard />
+      </template>
+
       <p v-else class="notice">此页面不存在。<a href="#/">返回持仓总览</a></p>
       <holding-form :show="formOpen" :holding="editing" @close="formOpen = false" @saved="saved" />
     </template>

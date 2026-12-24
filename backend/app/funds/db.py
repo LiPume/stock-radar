@@ -1,0 +1,387 @@
+"""Independent SQLite database for the personal fund discipline module.
+
+Physical isolation: never touches Dad's stock_radar.db schema or Alembic history.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import os
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import (
+    Boolean,
+    Float,
+    ForeignKey,
+    Integer,
+    JSON,
+    String,
+    Text,
+    create_engine,
+    event,
+    select,
+)
+from sqlalchemy.engine import make_url
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+DEFAULT_DISCIPLINE_NOTICE = """77 交易纪律（个人基金监控 · 总预算 8,000 元，债基与黄金不纳入本系统）
+
+一、三大方向与仓位分层（每方向平均 10 层）
+• 机器人方向（合并池）：总预算 4,000 元，1 层 = 400 元，安全仓 2~3 层（800~1,200 元），日常仓 5 层（2,000 元），加仓上限 8 层（3,200 元），25% 保收益线 = 1,000 元（900 元预警）。监控华夏 562500.SH + 易方达 159530.SZ，合并计算总层数与总累计收益。
+• 恒生科技方向：总预算 2,000 元，1 层 = 200 元，安全仓 2~3 层（400~600 元），25% 保收益线 = 500 元（450 元预警）。监控 513180.SH（现有约 50 元 A 类满 30 天免赎回费清掉，后续大跌改买 C 类）。
+• 软件服务方向：总预算 2,000 元，1 层 = 200 元，安全仓 2~3 层（400~600 元），25% 保收益线 = 500 元（450 元预警）。监控 159852.SZ（嘉实中证软件服务联接 C）。
+
+二、大跌补仓纪律（仓位达 8 层后停止加仓）
+• 跌幅 < 3%：安心睡觉，或看情况轻补 0.25 层。
+• 大跌 3% ~ 3.99%：加 0.5 ~ 1 层。
+• 大跌 4% ~ 5.99%：加 1 层。
+• 大跌 6% ~ 7.99%：加 1.5 ~ 2 层。
+• 大跌 ≥ 8%：直接加 2 层。
+• 当仓位加到 8 层时，如果继续下跌，保持不动。
+
+三、大涨止盈纪律（仅针对满 7 天份额，安全仓 ≤ 2 层硬保护）
+• 平时微涨（< +2.0%）：不提醒，安心睡觉。
+• 涨 +2.0% ~ +3.99%：手动减仓 1 层。
+• 大涨 +4.0% ~ +4.99%：减仓 1/4（支付宝选 1/4）。
+• 大涨 +5.0% ~ +7.99%：减仓 1/3（支付宝选 1/3）。
+• 大涨 ≥ +8.0%：直接减仓 1/2（支付宝选 1/2）。
+• 硬规则：当前仓位 ≤ 2 层时，无论当天涨多少，一律不触发减仓提醒；做 T 只做满 7 天部分（当天减仓自动排除昨天及未满 7 天加仓部分），没有满 7 天默认睡觉。
+
+四、25% 保收益线（最高优先级）
+• 某方向累计收益达到该方向总预算 × 25% 时，一键清到底仓 1 层（机器人 1,000 元 → 留底仓 400 元；恒科/软件 500 元 → 留底仓 200 元），之后等回调看情况再进。
+
+五、日常仓位节奏
+• 2~3 层是安全仓，平时保持 5 层左右玩；遇到大跌加到 8 层博完反弹，要立刻回收子弹退回 5 层左右日常仓。
+• 只有设定交易纪律约束自己，大跌才不恐慌，大涨才不贪心，稳稳把收益落袋。"""
+
+
+def fund_timestamp() -> str:
+    return datetime.now(SHANGHAI).isoformat(timespec="seconds")
+
+
+class FundBase(DeclarativeBase):
+    pass
+
+
+class FundPool(FundBase):
+    __tablename__ = "fund_pools"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    slug: Mapped[str] = mapped_column(String(64), unique=True)
+    name: Mapped[str] = mapped_column(String(80))
+    total_budget: Mapped[float] = mapped_column(Float)
+    total_layers: Mapped[int] = mapped_column(Integer, default=10)
+    max_buy_layers: Mapped[float] = mapped_column(Float, default=8.0)
+    safe_min_layers: Mapped[float] = mapped_column(Float, default=2.0)
+    safe_max_layers: Mapped[float] = mapped_column(Float, default=3.0)
+    daily_target_layers: Mapped[float] = mapped_column(Float, default=5.0)
+    profit_take_ratio: Mapped[float] = mapped_column(Float, default=0.25)
+    profit_warn_ratio: Mapped[float] = mapped_column(Float, default=0.225)
+    base_layers: Mapped[float] = mapped_column(Float, default=1.0)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+    updated_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+
+
+class FundItem(FundBase):
+    __tablename__ = "fund_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    pool_id: Mapped[int] = mapped_column(ForeignKey("fund_pools.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    fund_code: Mapped[str] = mapped_column(String(32), default="")
+    share_class: Mapped[str] = mapped_column(String(16), default="C")
+    proxy_etf_code: Mapped[str] = mapped_column(String(24))
+    proxy_etf_name: Mapped[str] = mapped_column(String(120), default="")
+    default_hold_days: Mapped[int] = mapped_column(Integer, default=7)
+    current_value: Mapped[float] = mapped_column(Float, default=0.0)
+    cumulative_profit: Mapped[float] = mapped_column(Float, default=0.0)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    synced_at: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    created_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+    updated_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+
+
+class FundTransaction(FundBase):
+    __tablename__ = "fund_transactions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    fund_item_id: Mapped[int] = mapped_column(ForeignKey("fund_items.id", ondelete="CASCADE"), index=True)
+    direction: Mapped[str] = mapped_column(String(8))  # BUY | SELL
+    trade_date: Mapped[str] = mapped_column(String(16))  # YYYY-MM-DD
+    before_cutoff: Mapped[bool] = mapped_column(Boolean, default=True)
+    confirm_date: Mapped[str] = mapped_column(String(16))  # YYYY-MM-DD
+    amount: Mapped[float] = mapped_column(Float)
+    remaining_amount: Mapped[float] = mapped_column(Float, default=0.0)
+    min_hold_days: Mapped[int] = mapped_column(Integer, default=7)
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+
+
+class FundQuote(FundBase):
+    __tablename__ = "fund_quotes"
+
+    etf_code: Mapped[str] = mapped_column(String(24), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), default="")
+    price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    prev_close: Mapped[float | None] = mapped_column(Float, nullable=True)
+    open_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    high_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    low_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    change_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    quote_time: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    provider: Mapped[str] = mapped_column(String(32), default="")
+    fetched_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class FundReport(FundBase):
+    __tablename__ = "fund_reports"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    trade_date: Mapped[str] = mapped_column(String(16), index=True)
+    trigger_type: Mapped[str] = mapped_column(String(24))  # scheduled | manual | test
+    slot_key: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
+    evaluated_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+    title: Mapped[str] = mapped_column(String(200))
+    body: Mapped[str] = mapped_column(Text)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    has_action: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class FundDelivery(FundBase):
+    __tablename__ = "fund_deliveries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    report_id: Mapped[int | None] = mapped_column(ForeignKey("fund_reports.id", ondelete="SET NULL"), nullable=True)
+    trade_date: Mapped[str] = mapped_column(String(16), index=True)
+    trigger_type: Mapped[str] = mapped_column(String(24))
+    title: Mapped[str] = mapped_column(String(200))
+    body: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(24))  # SENT | FAILED | SKIPPED | UNKNOWN | SENDING
+    response_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+
+
+class FundSetting(FundBase):
+    __tablename__ = "fund_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    notifications_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    report_time: Mapped[str] = mapped_column(String(8), default="14:35")
+    daily_limit: Mapped[int] = mapped_column(Integer, default=5)
+    discipline_notice: Mapped[str] = mapped_column(Text, default=DEFAULT_DISCIPLINE_NOTICE)
+    updated_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+
+
+def resolve_fund_database_url(stock_database_url: str | None = None, explicit_fund_url: str | None = None) -> str:
+    """Resolve an isolated SQLite path next to the stock DB without touching stock_radar.db."""
+    if explicit_fund_url:
+        return explicit_fund_url
+    env_url = os.getenv("FUND_DATABASE_URL", "").strip()
+    if env_url and stock_database_url is None:
+        return env_url
+    base_url = stock_database_url or os.getenv("DATABASE_URL", "sqlite:///./data/stock_radar.db")
+    parsed = make_url(base_url)
+    if parsed.database in (None, "", ":memory:"):
+        return "sqlite:///:memory:"
+    target = Path(parsed.database).parent / "fund_radar.db"
+    return f"sqlite:///{target}"
+
+
+class FundDB:
+    def __init__(self, url: str):
+        parsed = make_url(url)
+        if parsed.get_backend_name() != "sqlite":
+            raise ValueError("FUND_DATABASE_URL must identify a SQLite database")
+        options = {}
+        if parsed.database in (None, "", ":memory:"):
+            options["poolclass"] = StaticPool
+        else:
+            Path(parsed.database).parent.mkdir(parents=True, exist_ok=True)
+        self.engine = create_engine(url, connect_args={"check_same_thread": False, "timeout": 15}, **options)
+        event.listen(self.engine, "connect", self._configure_sqlite)
+        self.sessions = sessionmaker(self.engine, expire_on_commit=False)
+
+    @staticmethod
+    def _configure_sqlite(connection, _record) -> None:
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=15000")
+
+    def initialize(self, *, seed: bool = True, now: datetime | None = None) -> None:
+        with self.engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA journal_mode=WAL")
+        FundBase.metadata.create_all(self.engine)
+        if seed:
+            self.seed_defaults(now=now)
+
+    def seed_defaults(self, *, now: datetime | None = None) -> None:
+        clock = (now or datetime.now(SHANGHAI)).astimezone(SHANGHAI)
+        today = clock.date()
+        base_confirm = (today - timedelta(days=14)).isoformat()
+        recent_day = today.isoformat()
+        with self.sessions.begin() as session:
+            if session.get(FundSetting, 1) is None:
+                session.add(
+                    FundSetting(
+                        id=1,
+                        notifications_enabled=True,
+                        report_time="14:35",
+                        daily_limit=5,
+                        discipline_notice=DEFAULT_DISCIPLINE_NOTICE,
+                        updated_at=clock.isoformat(timespec="seconds"),
+                    )
+                )
+            existing_pool = session.scalar(select(FundPool.id).limit(1))
+            if existing_pool is not None:
+                return
+
+            robot = FundPool(
+                slug="robot",
+                name="机器人方向",
+                total_budget=4000.0,
+                total_layers=10,
+                max_buy_layers=8.0,
+                safe_min_layers=2.0,
+                safe_max_layers=3.0,
+                daily_target_layers=5.0,
+                profit_take_ratio=0.25,
+                profit_warn_ratio=0.225,
+                base_layers=1.0,
+                notes="华夏底仓 + 易方达 C 类补仓合并算池：1 层 = 400 元，8 层上限 = 3200 元，25% 保收益线 = 1000 元",
+                sort_order=1,
+            )
+            hstech = FundPool(
+                slug="hstech",
+                name="恒生科技方向",
+                total_budget=2000.0,
+                total_layers=10,
+                max_buy_layers=8.0,
+                safe_min_layers=2.0,
+                safe_max_layers=3.0,
+                daily_target_layers=5.0,
+                profit_take_ratio=0.25,
+                profit_warn_ratio=0.225,
+                base_layers=1.0,
+                notes="1 层 = 200 元，25% 保收益线 = 500 元；现有约 50 元 A 类满 30 天清掉，后续大跌改买 C 类",
+                sort_order=2,
+            )
+            software = FundPool(
+                slug="software",
+                name="软件服务方向",
+                total_budget=2000.0,
+                total_layers=10,
+                max_buy_layers=8.0,
+                safe_min_layers=2.0,
+                safe_max_layers=3.0,
+                daily_target_layers=5.0,
+                profit_take_ratio=0.25,
+                profit_warn_ratio=0.225,
+                base_layers=1.0,
+                notes="1 层 = 200 元，25% 保收益线 = 500 元",
+                sort_order=3,
+            )
+            session.add_all([robot, hstech, software])
+            session.flush()
+
+            hx_robot = FundItem(
+                pool_id=robot.id,
+                name="华夏中证机器人联接",
+                fund_code="018344",
+                share_class="C",
+                proxy_etf_code="562500.SH",
+                proxy_etf_name="机器人ETF华夏",
+                default_hold_days=7,
+                current_value=800.0,
+                cumulative_profit=0.0,
+                notes="目前底仓约 800 元（占 2 层）；可随时核对支付宝精确市值与累计收益",
+                sort_order=1,
+            )
+            ef_robot = FundItem(
+                pool_id=robot.id,
+                name="易方达国证机器人联接C",
+                fund_code="",
+                share_class="C",
+                proxy_etf_code="159530.SZ",
+                proxy_etf_name="机器人ETF易方达",
+                default_hold_days=7,
+                current_value=0.0,
+                cumulative_profit=0.0,
+                notes="后续大跌补仓主力标的（可补充支付宝 6 位联接代码）",
+                sort_order=2,
+            )
+            hx_hstech = FundItem(
+                pool_id=hstech.id,
+                name="华夏恒生科技联接",
+                fund_code="",
+                share_class="A",
+                proxy_etf_code="513180.SH",
+                proxy_etf_name="恒生科技ETF华夏",
+                default_hold_days=7,
+                current_value=50.0,
+                cumulative_profit=0.0,
+                notes="现有约 50 元 A 类（等满 30 天免赎回费清掉），后续大跌改买 C 类",
+                sort_order=1,
+            )
+            js_soft = FundItem(
+                pool_id=software.id,
+                name="嘉实中证软件服务联接C",
+                fund_code="",
+                share_class="C",
+                proxy_etf_code="159852.SZ",
+                proxy_etf_name="软件ETF嘉实",
+                default_hold_days=7,
+                current_value=100.0,
+                cumulative_profit=0.0,
+                notes="现有持仓约 100 元（可补充支付宝 6 位联接代码及真实买入日）",
+                sort_order=1,
+            )
+            session.add_all([hx_robot, ef_robot, hx_hstech, js_soft])
+            session.flush()
+
+            session.add_all(
+                [
+                    FundTransaction(
+                        fund_item_id=hx_robot.id,
+                        direction="BUY",
+                        trade_date=(today - timedelta(days=15)).isoformat(),
+                        before_cutoff=True,
+                        confirm_date=base_confirm,
+                        amount=800.0,
+                        remaining_amount=800.0,
+                        min_hold_days=7,
+                        note="初始底仓（默认按已满 7 天记录，可修改实际买入/确认日）",
+                    ),
+                    FundTransaction(
+                        fund_item_id=hx_hstech.id,
+                        direction="BUY",
+                        trade_date=recent_day,
+                        before_cutoff=True,
+                        confirm_date=recent_day,
+                        amount=50.0,
+                        remaining_amount=50.0,
+                        min_hold_days=30,
+                        note="现有 A 类约 50 元（请改为实际买入日以精确倒计时满 30 天免赎回费）",
+                    ),
+                    FundTransaction(
+                        fund_item_id=js_soft.id,
+                        direction="BUY",
+                        trade_date=recent_day,
+                        before_cutoff=True,
+                        confirm_date=recent_day,
+                        amount=100.0,
+                        remaining_amount=100.0,
+                        min_hold_days=7,
+                        note="现有 C 类约 100 元（请改为实际买入日以精确倒计时满 7 天）",
+                    ),
+                ]
+            )

@@ -105,7 +105,8 @@ def envelope(request: Request, data=None, error=None) -> dict:
 
 
 def create_app(database_url: str | None = None, password_hash: str | None = None,
-               scanner_factory=None) -> FastAPI:
+               scanner_factory=None, *, fund_database_url: str | None = None,
+               fund_service_factory=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         db = DB(database_url or os.getenv("DATABASE_URL", "sqlite:///./data/stock_radar.db"))
@@ -115,15 +116,27 @@ def create_app(database_url: str | None = None, password_hash: str | None = None
             scanner = ScanService(db)
         else:
             scanner = scanner_factory(db)
+        from .funds.db import FundDB, resolve_fund_database_url
+        from .funds.service import FundService
+        if fund_service_factory is None:
+            fund_db = FundDB(resolve_fund_database_url(database_url, fund_database_url))
+            fund_service = FundService(fund_db, scheduler_enabled=False if scanner_factory is not None else None)
+        else:
+            fund_service = fund_service_factory()
         app.state.db = db
         app.state.scanner = scanner
+        app.state.fund_service = fund_service
         app.state.auth = Auth(password_hash if password_hash is not None else os.getenv("ADMIN_PASSWORD_HASH", ""))
         try:
             scanner.start()
+            fund_service.start()
             yield
         finally:
-            scanner.stop()
-            db.engine.dispose()
+            try:
+                fund_service.stop()
+            finally:
+                scanner.stop()
+                db.engine.dispose()
 
     app = FastAPI(title="持仓雷达", version="1.1.0", lifespan=lifespan)
     default_origins = "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173"
@@ -345,7 +358,9 @@ def create_app(database_url: str | None = None, password_hash: str | None = None
             return envelope(request, {"transitions": [named_record(r) for r in transitions],
                                       "briefings": briefs, "deliveries": recent(Delivery)})
 
+    from .funds.router import create_fund_router
     app.include_router(api)
+    app.include_router(create_fund_router(require_token, envelope))
     dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
     if dist.is_dir():
         app.mount("/stock-radar", StaticFiles(directory=dist, html=True), name="pwa")

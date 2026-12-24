@@ -922,3 +922,414 @@ label small {
   .chartRangeButtons { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .chartRangeButtons button { min-height: 40px; }
 }
+
+/* Personal Fund Discipline Module (#/fund) */
+.fundTopBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+.fundTopBar .back {
+  margin: 0;
+}
+.fundHead {
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
+.fundHeadActions,
+.fundInlineBtns {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.compactBtn {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13px;
+}
+.fundSummary {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.fundSummary strong {
+  font-size: 26px;
+  font-variant-numeric: tabular-nums;
+}
+.fundSummary small {
+  display: block;
+  margin-top: 4px;
+}
+.fundBoard {
+  padding: 20px;
+  margin-bottom: 22px;
+  border-left: 4px solid var(--blue);
+}
+.ruleGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.ruleCard {
+  background: #f6f9fc;
+  border: 1px solid #e2eaf2;
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.ruleCard strong {
+  display: block;
+  font-size: 14px;
+  margin-bottom: 8px;
+  color: var(--blue);
+}
+.ruleCard ul {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: #364b61;
+}
+.disciplineText {
+  margin: 14px 0 0;
+  padding: 14px;
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.7;
+  color: #2c4156;
+}
+.fundSectionBar {
+  margin-top: 6px;
+}
+.poolCard {
+  padding: 20px;
+  margin-bottom: 18px;
+}
+.poolHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.poolTitleRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.tag.buy {
+  color: #0f6246;
+  background: #dff6ec;
+}
+.tag.sell {
+  color: #9b3d0a;
+  background: #ffece0;
+}
+.decisionBanner {
+  border-radius: 10px;
+  padding: 13px 15px;
+  margin-bottom: 14px;
+  border: 1px solid var(--border);
+  background: #f4f8fb;
+}
+.decisionBanner strong {
+  display: block;
+  font-size: 15px;
+  margin-bottom: 4px;
+}
+.decisionBanner p {
+  font-size: 14px;
+  line-height: 1.6;
+  color: #32475c;
+}
+.decisionBanner.buy {
+  background: #edf9f3;
+  border-color: #b7e4cf;
+}
+.decisionBanner.buy strong {
+  color: #0e5d42;
+}
+.decisionBanner.sell {
+  background: #fff5ee;
+  border-color: #f6ceb4;
+}
+.decisionBanner.sell strong {
+  color: #9e3908;
+}
+.decisionBanner.alert {
+  background: #fff1f2;
+  border-color: #f5bfc4;
+}
+.decisionBanner.alert strong {
+  color: #9e2934;
+}
+.decisionBanner.issue {
+  background: #fff8e6;
+  border-color: #f0d799;
+}
+.extraTip {
+  margin-top: 6px;
+  font-weight: 600;
+  color: #7c4a08;
+}
+.meterRow {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 16px;
+}
+.meterBox {
+  background: #f8fafc;
+  border: 1px solid #e4ecf3;
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+.meterHead,
+.meterFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.meterFoot {
+  margin-top: 6px;
+  color: var(--muted);
+}
+.progressTrack {
+  position: relative;
+  height: 10px;
+  background: #e2eaf2;
+  border-radius: 999px;
+  margin: 9px 0;
+  overflow: hidden;
+}
+.progressFill {
+  height: 100%;
+  background: var(--blue);
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+.progressFill.profit {
+  background: #1f8069;
+}
+.progressFill.profit.warn {
+  background: #c84626;
+}
+.progressTrack .marker {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: #ffffffd9;
+}
+.progressTrack .marker.max {
+  background: #c93b46;
+}
+.itemList {
+  display: grid;
+  gap: 12px;
+}
+.fundItemCard {
+  border: 1px solid #e2eaf2;
+  border-radius: 10px;
+  padding: 14px;
+  background: #fff;
+}
+.fundItemTop {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.fundItemName {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.pill {
+  font-size: 12px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #edf3f9;
+  color: var(--blue);
+  font-weight: 600;
+}
+.pill.code {
+  background: #f2f4f7;
+  color: #495d71;
+  font-variant-numeric: tabular-nums;
+}
+.etfRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 13px;
+  color: #364b61;
+  font-variant-numeric: tabular-nums;
+}
+.quotePct {
+  font-size: 15px;
+}
+.up {
+  color: #b92b27;
+}
+.down {
+  color: #167956;
+}
+.warnBadge {
+  font-size: 12px;
+  color: #82530b;
+  background: #fff3da;
+  padding: 2px 7px;
+  border-radius: 5px;
+}
+.warnInline {
+  color: #8b5508;
+}
+.fundItemMoney {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.fundItemMoney small {
+  display: block;
+  margin-top: 2px;
+}
+.itemNote {
+  font-size: 13px;
+  color: var(--muted);
+  margin-top: 8px;
+}
+.itemActions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #eef2f6;
+}
+.lotList {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed #d7e2ec;
+  display: grid;
+  gap: 8px;
+}
+.lotRow {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.lotRow b {
+  margin: 0 6px;
+}
+.lotBtns {
+  display: flex;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.dangerLink {
+  color: #a62c36;
+}
+.poolFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid #eef2f6;
+}
+.fundChannelBox {
+  margin-top: 18px;
+}
+.fundHistory {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.fundHistory h3 {
+  font-size: 16px;
+  margin-bottom: 10px;
+}
+.reportItem {
+  border: 1px solid #e4ecf3;
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  background: #f9fbfd;
+}
+.reportItem summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 14px;
+}
+.reportBody {
+  margin: 10px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.65;
+  color: #32475c;
+}
+.quickChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 12px 0 14px;
+}
+.chipBtn {
+  border: 1px solid #bacada;
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: 13px;
+  color: var(--blue);
+  background: #f3f7fb;
+  font-weight: 600;
+}
+.chipBtn:hover {
+  background: #e4eef8;
+}
+@media (max-width: 820px) {
+  .fundSummary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .fundSummary > div {
+    border-bottom: 1px solid var(--border);
+  }
+  .ruleGrid,
+  .meterRow {
+    grid-template-columns: 1fr;
+  }
+  .fundItemTop {
+    flex-direction: column;
+  }
+  .fundItemMoney {
+    text-align: left;
+  }
+}
