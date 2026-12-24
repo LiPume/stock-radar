@@ -12,6 +12,7 @@ from datetime import date, timedelta
 
 from scripts.market_probe import is_trading_day as sse_is_trading_day
 from .db import DEFAULT_77_RULES
+from .quotes import infer_hk_index_for_fund, item_primary_quote_key
 
 
 def is_cn_trading_day(day: date) -> tuple[bool, bool]:
@@ -36,43 +37,75 @@ def current_or_next_trading_day(day: date) -> date:
     return cursor
 
 
-def estimate_confirm_date(trade_date: date, before_cutoff: bool = True) -> date:
-    """Estimate Alipay off-exchange fund confirmation date (T+1 trading day)."""
+def advance_trading_days(day: date, count: int) -> date:
+    cursor = day
+    for _ in range(max(0, int(count))):
+        cursor = next_trading_day(cursor)
+    return cursor
+
+
+def estimate_confirm_date(trade_date: date, before_cutoff: bool = True, confirm_days: int = 1) -> date:
+    """Estimate confirmation date: T+0 (ETF/stock), T+1 (domestic off-fund), or T+2 (QDII/cross-border)."""
+    cdays = int(confirm_days)
+    if cdays <= 0:
+        return current_or_next_trading_day(trade_date)
     is_open, _ = is_cn_trading_day(trade_date)
     if is_open and before_cutoff:
         apply_day = trade_date
     else:
         apply_day = next_trading_day(trade_date)
-    return next_trading_day(apply_day)
+    return advance_trading_days(apply_day, cdays)
 
 
-def sell_confirm_date(as_of: date) -> date:
-    """If redeeming on `as_of` before 15:00, shares confirm redemption on the next trading day."""
+def sell_confirm_date(as_of: date, confirm_days: int = 1) -> date:
+    """Redemption confirmation day if selling on `as_of` before 15:00."""
+    cdays = int(confirm_days)
     apply_day = current_or_next_trading_day(as_of)
-    return next_trading_day(apply_day)
+    if cdays <= 0:
+        return apply_day
+    return advance_trading_days(apply_day, cdays)
 
 
-def earliest_eligible_sell_date(confirm_date: date, min_hold_days: int) -> date:
+def earliest_eligible_sell_date(confirm_date: date, min_hold_days: int, confirm_days: int = 1) -> date:
     """Earliest trading day after `confirm_date` whose redemption confirm satisfies min_hold_days."""
+    if min_hold_days <= 0:
+        return confirm_date
+    cdays = max(1, int(confirm_days))
     cursor = current_or_next_trading_day(confirm_date + timedelta(days=1))
     for _ in range(max(min_hold_days + 30, 45)):
         if is_cn_trading_day(cursor)[0]:
-            redeem_confirm = next_trading_day(cursor)
+            redeem_confirm = advance_trading_days(cursor, cdays)
             if (redeem_confirm - confirm_date).days >= min_hold_days:
                 return cursor
         cursor += timedelta(days=1)
     return confirm_date + timedelta(days=min_hold_days)
 
 
-def evaluate_lot_eligibility(confirm_date: date, min_hold_days: int, as_of: date) -> dict:
+def evaluate_lot_eligibility(
+    confirm_date: date, min_hold_days: int, as_of: date, confirm_days: int = 1
+) -> dict:
     """Check whether a buy lot is free of punitive short-term redemption fee on `as_of`.
 
-    Explicitly excludes shares bought yesterday (confirmed today) or still unconfirmed.
+    - For on-exchange assets (`min_hold_days == 0`): no 7-day fee lock.
+    - For off-exchange funds (`min_hold_days > 0`, T+1 or T+2): excludes unconfirmed/yesterday lots
+      and enforces `(redeem_confirm - confirm_date).days >= min_hold_days`.
     """
-    redeem_confirm = sell_confirm_date(as_of)
+    if min_hold_days <= 0:
+        eligible = confirm_date <= as_of
+        held_days = max(0, (as_of - confirm_date).days)
+        days_remaining = 0 if eligible else max(1, (confirm_date - as_of).days)
+        return {
+            "eligible": eligible,
+            "held_days": held_days,
+            "min_hold_days": 0,
+            "eligible_sell_date": confirm_date.isoformat(),
+            "days_remaining": days_remaining,
+        }
+    cdays = max(1, int(confirm_days))
+    redeem_confirm = sell_confirm_date(as_of, cdays)
     held_days = (redeem_confirm - confirm_date).days
     eligible = confirm_date < as_of and held_days >= min_hold_days
-    eligible_date = earliest_eligible_sell_date(confirm_date, min_hold_days)
+    eligible_date = earliest_eligible_sell_date(confirm_date, min_hold_days, cdays)
     days_remaining = 0 if eligible else max(1, (eligible_date - as_of).days)
     return {
         "eligible": eligible,
@@ -222,6 +255,14 @@ def _round2(value: float) -> float:
 
 
 def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping | None, as_of: date) -> dict:
+    asset_type = str(getattr(item, "asset_type", None) or "OFF_FUND").upper()
+    market = str(getattr(item, "market", None) or "CN").upper()
+    default_cdays = 0 if asset_type in ("ETF", "A_STOCK", "HK_STOCK") else (2 if market == "HK" else 1)
+    raw_cdays = getattr(item, "confirm_days", None)
+    confirm_days = default_cdays if raw_cdays is None else int(raw_cdays)
+    position_ratio = getattr(item, "position_ratio", None)
+    quote_key = item_primary_quote_key(item)
+
     tx_list = list(transactions)
     remainings = compute_fifo_remainings(tx_list)
     raw_eligible = 0.0
@@ -233,12 +274,13 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
     for tx in sorted(tx_list, key=lambda t: (t.trade_date, t.id), reverse=True):
         rem = remainings.get(tx.id, 0.0) if tx.direction == "BUY" else 0.0
         elig = None
+        mhd = int(tx.min_hold_days) if tx.min_hold_days is not None else (0 if asset_type != "OFF_FUND" else 7)
         if tx.direction == "BUY" and rem > 0.005:
             cdate = date.fromisoformat(tx.confirm_date)
-            elig = evaluate_lot_eligibility(cdate, int(tx.min_hold_days or 7), as_of)
+            elig = evaluate_lot_eligibility(cdate, mhd, as_of, confirm_days=confirm_days)
             if elig["eligible"]:
                 raw_eligible += rem
-                if int(tx.min_hold_days or 7) >= 30:
+                if mhd >= 30:
                     special_30d_ready.append({"tx_id": tx.id, "amount": _round2(rem), "confirm_date": tx.confirm_date})
             else:
                 raw_locked += rem
@@ -247,7 +289,7 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
                         "tx_id": tx.id,
                         "amount": _round2(rem),
                         "confirm_date": tx.confirm_date,
-                        "min_hold_days": int(tx.min_hold_days or 7),
+                        "min_hold_days": mhd,
                         "eligible_sell_date": elig["eligible_sell_date"],
                         "days_remaining": elig["days_remaining"],
                     }
@@ -262,7 +304,7 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
                 "confirm_date": tx.confirm_date,
                 "amount": _round2(tx.amount),
                 "remaining_amount": _round2(rem),
-                "min_hold_days": int(tx.min_hold_days or 7),
+                "min_hold_days": mhd,
                 "note": tx.note or "",
                 "eligibility": elig,
             }
@@ -276,8 +318,12 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
         eligible_sell_amount = 0.0
         locked_amount = 0.0
     elif total_lots_remaining <= 0.005:
-        eligible_sell_amount = 0.0
-        locked_amount = current_value
+        if asset_type != "OFF_FUND" and int(getattr(item, "default_hold_days", 0) or 0) == 0:
+            eligible_sell_amount = current_value
+            locked_amount = 0.0
+        else:
+            eligible_sell_amount = 0.0
+            locked_amount = current_value
     else:
         ratio = raw_eligible / total_lots_remaining
         eligible_sell_amount = _round2(min(current_value, current_value * ratio))
@@ -292,18 +338,25 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
 
     locked_lots.sort(key=lambda x: (x["days_remaining"], x["eligible_sell_date"]))
     next_unlock = locked_lots[0] if locked_lots else None
+    resolved_code = (quote.get("etf_code") if quote and quote.get("etf_code") else None) or quote_key or item.proxy_etf_code
 
     return {
         "id": item.id,
         "pool_id": item.pool_id,
         "name": item.name,
+        "asset_type": asset_type,
+        "market": market,
+        "confirm_days": confirm_days,
+        "position_ratio": position_ratio,
+        "quote_key": quote_key,
         "fund_code": item.fund_code or "",
         "share_class": item.share_class or "C",
-        "proxy_etf_code": item.proxy_etf_code,
+        "proxy_etf_code": item.proxy_etf_code or "",
         "proxy_etf_name": (quote.get("name") if quote_ok and quote.get("name") else None)
         or item.proxy_etf_name
-        or item.proxy_etf_code,
-        "default_hold_days": int(item.default_hold_days or 7),
+        or item.proxy_etf_code
+        or item.name,
+        "default_hold_days": int(item.default_hold_days) if item.default_hold_days is not None else 7,
         "current_value": current_value,
         "cumulative_profit": cumulative_profit,
         "est_today_profit": est_today_profit,
@@ -318,13 +371,16 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
         "enabled": bool(item.enabled),
         "synced_at": item.synced_at,
         "quote": {
-            "etf_code": item.proxy_etf_code,
-            "name": (quote.get("name") if quote and quote.get("name") else None) or item.proxy_etf_name or "",
+            "etf_code": resolved_code,
+            "name": (quote.get("name") if quote and quote.get("name") else None) or item.proxy_etf_name or item.name,
             "price": quote.get("price") if quote else None,
             "prev_close": quote.get("prev_close") if quote else None,
             "change_pct": round(float(quote["change_pct"]), 2) if quote_ok else None,
             "raw_change_pct": change_pct,
             "quote_time": quote.get("quote_time") if quote else None,
+            "quote_date": quote.get("quote_date") if quote else None,
+            "quote_kind": (quote.get("quote_kind") if quote else None) or "MARKET",
+            "detail": (quote.get("detail") if quote else None) or "",
             "provider": quote.get("provider") if quote else "",
             "fetched_at": quote.get("fetched_at") if quote else None,
             "error": quote.get("error") if quote else "尚未拉取行情",
@@ -346,12 +402,36 @@ def _select_reference_quote(evaluated_items: list[dict]) -> dict | None:
     else:
         chosen = max(valid, key=lambda x: abs(x["quote"]["raw_change_pct"]))
     return {
-        "etf_code": chosen["proxy_etf_code"],
+        "etf_code": chosen["quote"]["etf_code"],
         "etf_name": chosen["proxy_etf_name"],
         "item_name": chosen["name"],
         "change_pct": chosen["quote"]["raw_change_pct"],
         "price": chosen["quote"]["price"],
+        "quote_kind": chosen["quote"]["quote_kind"],
+        "detail": chosen["quote"]["detail"],
     }
+
+
+def _resolve_item_quote(item: object, quotes: Mapping[str, Mapping], *, prefer_hk_index: bool = False) -> Mapping | None:
+    atype = str(getattr(item, "asset_type", None) or "OFF_FUND").upper()
+    mkt = str(getattr(item, "market", None) or "CN").upper()
+    fcode = str(getattr(item, "fund_code", None) or "").strip()
+    proxy = getattr(item, "proxy_etf_code", "") or ""
+    if prefer_hk_index and atype == "OFF_FUND" and mkt == "HK" and not fcode:
+        hk_idx = infer_hk_index_for_fund(getattr(item, "name", ""), proxy)
+        if hk_idx:
+            hk_q = quotes.get(hk_idx)
+            if hk_q and hk_q.get("error") is None and hk_q.get("price") is not None:
+                return hk_q
+    primary_key = item_primary_quote_key(item)
+    primary = quotes.get(primary_key) if primary_key else None
+    if primary and primary.get("error") is None and primary.get("price") is not None:
+        return primary
+    if proxy and proxy != primary_key:
+        fallback = quotes.get(proxy)
+        if fallback:
+            return fallback
+    return primary
 
 
 def evaluate_pool(
@@ -359,13 +439,23 @@ def evaluate_pool(
     items_with_txs: list[tuple[object, Iterable[object]]],
     quotes: Mapping[str, Mapping],
     as_of: date,
+    *,
+    prefer_hk_index: bool = False,
 ) -> dict:
     """Evaluate one strategy direction pool under its declarative discipline rules."""
     rules = normalize_rules(pool.rules)
     evaluated_items = [
-        evaluate_item(item, txs, quotes.get(item.proxy_etf_code), as_of) for item, txs in items_with_txs
+        evaluate_item(item, txs, _resolve_item_quote(item, quotes, prefer_hk_index=prefer_hk_index), as_of)
+        for item, txs in items_with_txs
     ]
     active_items = [i for i in evaluated_items if i["enabled"]]
+    markets = {i["market"] for i in active_items}
+    if markets == {"HK"}:
+        pool_market = "HK"
+    elif "HK" in markets and "CN" in markets:
+        pool_market = "MIXED"
+    else:
+        pool_market = "CN"
     layer_amount = _round2(pool.total_budget / max(1, pool.total_layers))
     current_value = _round2(sum(i["current_value"] for i in active_items))
     current_layers = round(current_value / layer_amount, 2) if layer_amount > 0 else 0.0
@@ -383,7 +473,7 @@ def evaluate_pool(
     take_pct_label = f"{round(pool.profit_take_ratio * 100):g}%"
 
     ref = _select_reference_quote(evaluated_items)
-    missing_etfs = [i["proxy_etf_code"] for i in active_items if not i["quote"]["ok"]]
+    missing_etfs = [i["quote_key"] or i["proxy_etf_code"] or i["name"] for i in active_items if not i["quote"]["ok"]]
 
     extra_notes: list[str] = []
     near_profit_warning = False
@@ -610,7 +700,9 @@ def evaluate_pool(
             "rules": rules,
             "notes": pool.notes,
             "enabled": pool.enabled,
+            "market": pool_market,
         },
+        "pool_market": pool_market,
         "metrics": {
             "current_value": current_value,
             "current_layers": current_layers,

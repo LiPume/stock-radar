@@ -64,6 +64,24 @@ export interface FundTx {
   eligibility: LotEligibility | null
 }
 
+export type AssetType = 'OFF_FUND' | 'ETF' | 'A_STOCK' | 'HK_STOCK'
+export type MarketSession = 'CN' | 'HK'
+export type MarketPhase = 'PRE_OPEN' | 'TRADING' | 'CLOSED' | 'HOLIDAY'
+
+export interface LookupAssetItem {
+  asset_type: AssetType
+  name: string
+  fund_code: string
+  proxy_etf_code: string
+  proxy_etf_name: string
+  share_class: 'A' | 'C' | 'ETF' | 'OTHER'
+  market: MarketSession
+  confirm_days: number
+  default_hold_days: number
+  position_ratio: number | null
+  badge: string
+}
+
 export interface FundQuoteInfo {
   etf_code: string
   name: string
@@ -72,6 +90,9 @@ export interface FundQuoteInfo {
   change_pct: number | null
   raw_change_pct: number | null
   quote_time: string | null
+  quote_date?: string | null
+  quote_kind?: 'OFFICIAL_NAV' | 'HOLDINGS_EST' | 'PROXY_EST' | 'MARKET'
+  detail?: string
   provider: string
   fetched_at: string | null
   error: string | null
@@ -82,6 +103,11 @@ export interface FundItemView {
   id: number
   pool_id: number
   name: string
+  asset_type: AssetType
+  market: MarketSession
+  confirm_days: number
+  position_ratio: number | null
+  quote_key: string
   fund_code: string
   share_class: 'A' | 'C' | 'ETF' | 'OTHER'
   proxy_etf_code: string
@@ -129,7 +155,10 @@ export interface FundPoolView {
     rules: PoolRules
     notes: string
     enabled: boolean
+    market?: 'CN' | 'HK' | 'MIXED'
   }
+  pool_market?: 'CN' | 'HK' | 'MIXED'
+  pool_phase?: MarketPhase
   metrics: {
     current_value: number
     current_layers: number
@@ -151,6 +180,8 @@ export interface FundPoolView {
     item_name: string
     change_pct: number
     price: number
+    quote_kind?: string
+    detail?: string
   } | null
   decision: {
     action: string
@@ -204,7 +235,8 @@ export interface FundDashboardData {
   as_of: string
   trade_date: string
   is_trading_day: boolean
-  market_phase?: 'PRE_OPEN' | 'TRADING' | 'CLOSED' | 'HOLIDAY'
+  market_phase?: MarketPhase
+  hk_market_phase?: MarketPhase
   calendar_covered: boolean
   user?: FundUserProfile
   summary: {
@@ -286,6 +318,7 @@ export const fundApi = {
     api('/funds/auth/change-password', 'POST', body),
   updateSendkey: (sendkey: string) => api<FundUserProfile>('/funds/sendkey', 'PUT', { sendkey }),
   presets: () => api<Record<string, PoolRules>>('/funds/presets'),
+  lookup: (q: string) => api<LookupAssetItem[]>(`/funds/lookup?q=${encodeURIComponent(q)}`),
   exportData: () => api<Record<string, unknown>>('/funds/account/export'),
   deleteAccount: (password: string) => api('/funds/account/delete', 'POST', { password }),
   dashboard: () => api<FundDashboardData>('/funds/dashboard'),

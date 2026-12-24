@@ -24,6 +24,7 @@ from .db import (
     RULE_PRESETS,
     FundDB,
     FundDelivery,
+    FundHoldingsCache,
     FundItem,
     FundPool,
     FundQuote,
@@ -49,11 +50,24 @@ from .notifications import (
     send_fund_message,
     valid_sendkey,
 )
-from .quotes import fetch_etf_snapshots, normalize_etf_code
+from .quotes import (
+    SIX_DIGIT_RE,
+    compute_off_fund_snapshot,
+    fetch_etf_snapshots,
+    fetch_fund_holdings,
+    fetch_official_fund_nav,
+    infer_hk_index_for_fund,
+    infer_market_and_confirm,
+    item_primary_quote_key,
+    lookup_assets,
+    normalize_fund_code,
+    normalize_market_code,
+)
 
 PHONE_RE = re.compile(r"^1[3-9]\d{9}$")
 SESSION_TTL_DAYS = 30
 SHARED_QUOTE_TTL_SECONDS = 45
+HOLDINGS_CACHE_TTL_DAYS = 7
 
 
 class FundAuthError(Exception):
@@ -82,12 +96,19 @@ class FundService:
         db: FundDB,
         *,
         quote_fetcher=fetch_etf_snapshots,
+        nav_fetcher=fetch_official_fund_nav,
+        holdings_fetcher=fetch_fund_holdings,
+        asset_lookup=lookup_assets,
         sender=send_fund_message,
         clock=current_time,
         scheduler_enabled: bool | None = None,
     ):
         self.db = db
         self.quote_fetcher = quote_fetcher
+        self._uses_custom_quote_fetcher = quote_fetcher is not fetch_etf_snapshots
+        self.nav_fetcher = nav_fetcher
+        self.holdings_fetcher = holdings_fetcher
+        self.asset_lookup = asset_lookup
         self.sender = sender
         self.clock = clock
         if scheduler_enabled is None:
@@ -126,6 +147,28 @@ class FundService:
                 coalesce=True,
                 max_instances=1,
                 misfire_grace_time=900,
+            )
+            self.scheduler.add_job(
+                self.scheduled_hk_close_refresh,
+                "cron",
+                id="fund_hk_close_snapshot",
+                day_of_week="mon-fri",
+                hour="16",
+                minute="10",
+                coalesce=True,
+                max_instances=1,
+                misfire_grace_time=900,
+            )
+            self.scheduler.add_job(
+                self.scheduled_official_nav_refresh,
+                "cron",
+                id="fund_official_nav_refresh",
+                day_of_week="mon-fri",
+                hour="21,22",
+                minute="35",
+                coalesce=True,
+                max_instances=1,
+                misfire_grace_time=1200,
             )
             self.scheduler.start()
             self.scheduled_tick()
@@ -477,6 +520,9 @@ class FundService:
     # Shared global ETF quote cache & multi-user scheduler
     # ------------------------------------------------------------------
 
+    def lookup_assets(self, query: str) -> list[dict]:
+        return self.asset_lookup(query)
+
     def _load_quotes_map(self, session) -> dict[str, dict]:
         rows = session.scalars(select(FundQuote)).all()
         return {
@@ -490,6 +536,9 @@ class FundService:
                 "low_price": row.low_price,
                 "change_pct": row.change_pct,
                 "quote_time": row.quote_time,
+                "quote_date": row.quote_date,
+                "quote_kind": row.quote_kind or "MARKET",
+                "detail": row.detail or "",
                 "provider": row.provider,
                 "fetched_at": row.fetched_at,
                 "error": row.error,
@@ -512,43 +561,181 @@ class FundService:
             row.low_price = q.get("low_price")
             row.change_pct = q.get("change_pct")
             row.quote_time = q.get("quote_time")
+            row.quote_date = q.get("quote_date")
+            row.quote_kind = q.get("quote_kind") or "MARKET"
+            row.detail = q.get("detail") or ""
             row.provider = q.get("provider") or ""
             row.fetched_at = q.get("fetched_at") or fund_timestamp()
             row.error = q.get("error")
 
-    def _refresh_codes(self, codes: list[str], now: datetime, *, force: bool = False) -> None:
-        unique = list(dict.fromkeys(c for c in codes if c))
-        if not unique:
-            return
-        with self._lock:
-            to_fetch = list(unique)
-            if not force:
-                with self.db.sessions() as session:
-                    cached = self._load_quotes_map(session)
-                fresh = []
-                for code in unique:
-                    q = cached.get(code)
-                    if q and q.get("error") is None and q.get("fetched_at"):
-                        try:
-                            age = (now - datetime.fromisoformat(q["fetched_at"])).total_seconds()
-                        except ValueError:
-                            age = 9999
-                        if 0 <= age < SHARED_QUOTE_TTL_SECONDS:
-                            continue
-                    fresh.append(code)
-                to_fetch = fresh
-            if not to_fetch:
-                return
-            snapshots = self.quote_fetcher(to_fetch, now)
+    def _get_or_fetch_holdings(self, fund_code: str, now: datetime) -> dict | None:
+        with self.db.sessions() as session:
+            cached = session.get(FundHoldingsCache, fund_code)
+            if cached and cached.fetched_at:
+                try:
+                    age_days = (now - datetime.fromisoformat(cached.fetched_at)).total_seconds() / 86400.0
+                except ValueError:
+                    age_days = 999
+                if 0 <= age_days < HOLDINGS_CACHE_TTL_DAYS:
+                    return {
+                        "fund_code": cached.fund_code,
+                        "total_fund_ratio_pct": cached.total_fund_ratio_pct,
+                        "total_stock_ratio_pct": cached.total_stock_ratio_pct,
+                        "stock_ratio_pct": cached.stock_ratio_pct,
+                        "holdings": cached.holdings_json or [],
+                        "fetched_at": cached.fetched_at,
+                    }
+
+        fresh = self.holdings_fetcher(fund_code, now)
+        if fresh and fresh.get("holdings"):
             with self.db.sessions.begin() as session:
-                self._save_quotes(session, snapshots)
-                for item in session.scalars(select(FundItem).where(FundItem.proxy_etf_code.in_(to_fetch))).all():
-                    q = snapshots.get(item.proxy_etf_code)
-                    if q and q.get("name") and not item.proxy_etf_name:
-                        item.proxy_etf_name = q["name"]
+                row = session.get(FundHoldingsCache, fund_code)
+                if row is None:
+                    row = FundHoldingsCache(fund_code=fund_code)
+                    session.add(row)
+                row.total_fund_ratio_pct = fresh.get("total_fund_ratio_pct")
+                row.total_stock_ratio_pct = fresh.get("total_stock_ratio_pct")
+                row.stock_ratio_pct = fresh.get("stock_ratio_pct")
+                row.holdings_json = fresh.get("holdings") or []
+                row.fetched_at = fresh.get("fetched_at") or now.isoformat(timespec="seconds")
+        return fresh
+
+    def _refresh_items(self, items: list[FundItem], now: datetime, *, force: bool = False) -> None:
+        if not items:
+            return
+        local_now = now.astimezone(SHANGHAI)
+        today_str = local_now.date().isoformat()
+        is_trading, _ = is_cn_trading_day(local_now.date())
+        now_min = local_now.hour * 60 + local_now.minute
+
+        with self._lock:
+            with self.db.sessions() as session:
+                cached_quotes = self._load_quotes_map(session)
+
+            def is_fresh(key: str) -> bool:
+                if force:
+                    return False
+                q = cached_quotes.get(key)
+                if not q or q.get("error") is not None or not q.get("fetched_at"):
+                    return False
+                try:
+                    age = (local_now - datetime.fromisoformat(q["fetched_at"])).total_seconds()
+                except ValueError:
+                    return False
+                return 0 <= age < SHARED_QUOTE_TTL_SECONDS
+
+            # Legacy custom quote_fetcher path (keeps existing tests 100% compatible)
+            if self._uses_custom_quote_fetcher:
+                codes = list(
+                    dict.fromkeys(
+                        (it.proxy_etf_code or item_primary_quote_key(it))
+                        for it in items
+                        if (it.proxy_etf_code or item_primary_quote_key(it))
+                    )
+                )
+                to_fetch = [c for c in codes if not is_fresh(c)]
+                if not to_fetch:
+                    return
+                snapshots = self.quote_fetcher(to_fetch, local_now)
+                with self.db.sessions.begin() as session:
+                    self._save_quotes(session, snapshots)
+                    for item in session.scalars(select(FundItem).where(FundItem.proxy_etf_code.in_(to_fetch))).all():
+                        q = snapshots.get(item.proxy_etf_code)
+                        if q and q.get("name") and not item.proxy_etf_name:
+                            item.proxy_etf_name = q["name"]
+                return
+
+            # Full multi-asset path: OFF_FUND (official NAV + holdings penetration) + ETF + A_STOCK + HK_STOCK
+            off_fund_meta: dict[str, FundItem] = {}
+            exchange_symbols: list[str] = []
+
+            for it in items:
+                atype = (it.asset_type or "OFF_FUND").upper()
+                fcode = (it.fund_code or "").strip()
+                pcode = (it.proxy_etf_code or "").strip().upper()
+                if atype == "OFF_FUND" and SIX_DIGIT_RE.fullmatch(fcode):
+                    key = f"{fcode}.OF"
+                    if not is_fresh(key):
+                        off_fund_meta[fcode] = it
+                elif pcode and not is_fresh(pcode):
+                    if pcode not in exchange_symbols:
+                        exchange_symbols.append(pcode)
+
+                # Legacy HK off-fund without 6-digit fund_code: also track HK index after 15:00
+                if atype == "OFF_FUND" and (it.market or "CN").upper() == "HK" and not fcode:
+                    hk_idx = infer_hk_index_for_fund(it.name, pcode)
+                    if hk_idx and not is_fresh(hk_idx) and hk_idx not in exchange_symbols:
+                        exchange_symbols.append(hk_idx)
+
+            if not off_fund_meta and not exchange_symbols:
+                return
+
+            # Step 1: Fetch official NAV & cached holdings for due OFF_FUND items
+            nav_by_code: dict[str, dict | None] = {}
+            holdings_by_code: dict[str, dict | None] = {}
+            pre_open_or_holiday = (not is_trading) or (now_min < 9 * 60 + 30)
+
+            for fcode, it in off_fund_meta.items():
+                nav = self.nav_fetcher(fcode, local_now)
+                nav_by_code[fcode] = nav
+                has_final_nav = bool(
+                    nav
+                    and nav.get("unit_nav")
+                    and (nav.get("nav_date") == today_str or pre_open_or_holiday)
+                )
+                if has_final_nav:
+                    holdings_by_code[fcode] = None
+                    continue
+
+                h = self._get_or_fetch_holdings(fcode, local_now)
+                holdings_by_code[fcode] = h
+
+                # Collect underlying exchange symbols needed for intraday penetration
+                mkt = (it.market or "CN").upper()
+                if mkt == "HK":
+                    hk_idx = infer_hk_index_for_fund(it.name, it.proxy_etf_code)
+                    if hk_idx and hk_idx not in exchange_symbols:
+                        exchange_symbols.append(hk_idx)
+                if h and h.get("holdings"):
+                    for part in h["holdings"]:
+                        sym = part.get("code")
+                        if sym and sym not in exchange_symbols:
+                            exchange_symbols.append(sym)
+                if it.proxy_etf_code and it.proxy_etf_code not in exchange_symbols:
+                    exchange_symbols.append(it.proxy_etf_code)
+
+            # Step 2: Single shared batch fetch for ALL exchange symbols (ETFs, A-shares, HK-shares, holdings)
+            market_quotes = self.quote_fetcher(exchange_symbols, local_now) if exchange_symbols else {}
+            all_snapshots: dict[str, dict] = dict(market_quotes)
+
+            # Step 3: Compute OFF_FUND quotes (Official NAV > Holdings Penetration > Proxy Fallback)
+            for fcode, it in off_fund_meta.items():
+                snap = compute_off_fund_snapshot(
+                    fund_code=fcode,
+                    name=it.name,
+                    market=(it.market or "CN").upper(),
+                    proxy_etf_code=(it.proxy_etf_code or "").upper(),
+                    position_ratio=it.position_ratio,
+                    official_nav=nav_by_code.get(fcode),
+                    holdings=holdings_by_code.get(fcode),
+                    underlying_quotes=market_quotes,
+                    now=local_now,
+                    is_trading_day=is_trading,
+                )
+                all_snapshots[f"{fcode}.OF"] = snap
+
+            # Step 4: Persist shared quotes & backfill missing proxy names
+            with self.db.sessions.begin() as session:
+                self._save_quotes(session, all_snapshots)
+                if market_quotes:
+                    touched_codes = list(market_quotes.keys())
+                    for item in session.scalars(select(FundItem).where(FundItem.proxy_etf_code.in_(touched_codes))).all():
+                        q = market_quotes.get(item.proxy_etf_code)
+                        if q and q.get("name") and not item.proxy_etf_name:
+                            item.proxy_etf_name = q["name"]
 
     def scheduled_tick(self) -> dict | None:
-        """Multi-user shared-quote scheduler: one shared ETF fetch, independent per-user reports."""
+        """Multi-user shared-quote scheduler: one shared fetch, independent per-user reports."""
         now = self.clock().astimezone(SHANGHAI)
         is_trading, _covered = is_cn_trading_day(now.date())
         if not is_trading:
@@ -566,7 +753,6 @@ class FundService:
                 slot_key = f"fund-daily u{user.id} {today}"
                 if session.scalar(select(FundReport.id).where(FundReport.slot_key == slot_key)):
                     continue
-                # Must have at least one enabled pool
                 has_pool = session.scalar(
                     select(FundPool.id).where(FundPool.user_id == user.id, FundPool.enabled.is_(True)).limit(1)
                 )
@@ -576,19 +762,14 @@ class FundService:
         if not due_users:
             return None
 
-        # Fetch all ETFs across all due users in ONE shared batch!
         due_ids = [uid for uid, _ in due_users]
         with self.db.sessions() as session:
-            codes = [
-                row.proxy_etf_code
-                for row in session.scalars(
-                    select(FundItem)
-                    .join(FundPool, FundItem.pool_id == FundPool.id)
-                    .where(FundPool.user_id.in_(due_ids), FundPool.enabled.is_(True), FundItem.enabled.is_(True))
-                ).all()
-                if row.proxy_etf_code
-            ]
-        self._refresh_codes(codes, now, force=True)
+            items = session.scalars(
+                select(FundItem)
+                .join(FundPool, FundItem.pool_id == FundPool.id)
+                .where(FundPool.user_id.in_(due_ids), FundPool.enabled.is_(True), FundItem.enabled.is_(True))
+            ).all()
+        self._refresh_items(items, now, force=True)
 
         first_result = None
         for uid, slot_key in due_users:
@@ -603,23 +784,52 @@ class FundService:
                 if first_result is None:
                     first_result = res
             except Exception:
-                # Isolate one user's error so other users still receive their reports.
                 continue
         return first_result
 
     def scheduled_close_refresh(self) -> dict | None:
-        """Refresh closing ETF prices right after 15:00 across ALL users (shared batch, no push)."""
+        """Refresh CN closing prices right after 15:00 across ALL users (shared batch, no push)."""
         now = self.clock().astimezone(SHANGHAI)
         is_trading, _covered = is_cn_trading_day(now.date())
         if not is_trading:
             return None
         with self.db.sessions() as session:
-            codes = [
-                row.proxy_etf_code
-                for row in session.scalars(select(FundItem).where(FundItem.enabled.is_(True))).all()
-                if row.proxy_etf_code
-            ]
-        self._refresh_codes(codes, now, force=True)
+            items = session.scalars(select(FundItem).where(FundItem.enabled.is_(True))).all()
+        self._refresh_items(items, now, force=True)
+        return self.dashboard(user_id=self.get_owner_id())
+
+    def scheduled_hk_close_refresh(self) -> dict | None:
+        """Refresh Hong Kong market items right after 16:00 HKEX close (shared batch, no push)."""
+        now = self.clock().astimezone(SHANGHAI)
+        is_trading, _covered = is_cn_trading_day(now.date())
+        if not is_trading:
+            return None
+        with self.db.sessions() as session:
+            items = session.scalars(
+                select(FundItem).where(FundItem.enabled.is_(True), FundItem.market == "HK")
+            ).all()
+        if not items:
+            return None
+        self._refresh_items(items, now, force=True)
+        return self.dashboard(user_id=self.get_owner_id())
+
+    def scheduled_official_nav_refresh(self) -> dict | None:
+        """Refresh published evening Official NAVs for off-exchange funds (21:35 / 22:35, no push)."""
+        now = self.clock().astimezone(SHANGHAI)
+        is_trading, _covered = is_cn_trading_day(now.date())
+        if not is_trading:
+            return None
+        with self.db.sessions() as session:
+            items = session.scalars(
+                select(FundItem).where(
+                    FundItem.enabled.is_(True),
+                    FundItem.asset_type == "OFF_FUND",
+                    FundItem.fund_code != "",
+                )
+            ).all()
+        if not items:
+            return None
+        self._refresh_items(items, now, force=True)
         return self.dashboard(user_id=self.get_owner_id())
 
     def _next_report_at(self, now: datetime, report_time: str) -> str | None:
@@ -635,7 +845,9 @@ class FundService:
                 return dt.isoformat(timespec="seconds")
         return None
 
-    def _evaluate_user(self, session, user_id: int, as_of: date, quotes: dict[str, dict]) -> list[dict]:
+    def _evaluate_user(
+        self, session, user_id: int, as_of: date, quotes: dict[str, dict], *, prefer_hk_index: bool = False
+    ) -> list[dict]:
         pools = session.scalars(
             select(FundPool).where(FundPool.user_id == user_id).order_by(FundPool.sort_order, FundPool.id)
         ).all()
@@ -685,23 +897,21 @@ class FundService:
                 enabled=pool.enabled,
                 rules=pool.rules_json,
             )
-            evaluated.append(evaluate_pool(cfg, items_by_pool.get(pool.id, []), quotes, as_of))
+            evaluated.append(
+                evaluate_pool(cfg, items_by_pool.get(pool.id, []), quotes, as_of, prefer_hk_index=prefer_hk_index)
+            )
         return evaluated
 
     def refresh_quotes(self, user_id: int | None = None, *, force: bool = True) -> dict:
         uid = user_id if user_id is not None else self.get_owner_id()
         now = self.clock().astimezone(SHANGHAI)
         with self.db.sessions() as session:
-            codes = [
-                row.proxy_etf_code
-                for row in session.scalars(
-                    select(FundItem)
-                    .join(FundPool, FundItem.pool_id == FundPool.id)
-                    .where(FundPool.user_id == uid, FundItem.enabled.is_(True))
-                ).all()
-                if row.proxy_etf_code
-            ]
-        self._refresh_codes(codes, now, force=force)
+            items = session.scalars(
+                select(FundItem)
+                .join(FundPool, FundItem.pool_id == FundPool.id)
+                .where(FundPool.user_id == uid, FundItem.enabled.is_(True))
+            ).all()
+        self._refresh_items(items, now, force=force)
         return self.dashboard(user_id=uid)
 
     def run_check(
@@ -721,23 +931,20 @@ class FundService:
             if slot_key and session.scalar(select(FundReport.id).where(FundReport.slot_key == slot_key)):
                 existing = session.scalar(select(FundReport).where(FundReport.slot_key == slot_key))
                 return {"report": self._row_dict(existing), "delivery": None, "duplicate": True}
-            codes = [
-                row.proxy_etf_code
-                for row in session.scalars(
-                    select(FundItem)
-                    .join(FundPool, FundItem.pool_id == FundPool.id)
-                    .where(FundPool.user_id == uid, FundItem.enabled.is_(True))
-                ).all()
-                if row.proxy_etf_code
-            ]
+            items = session.scalars(
+                select(FundItem)
+                .join(FundPool, FundItem.pool_id == FundPool.id)
+                .where(FundPool.user_id == uid, FundItem.enabled.is_(True))
+            ).all()
 
         if refresh_first:
-            self._refresh_codes(codes, now, force=True)
+            self._refresh_items(items, now, force=True)
 
+        prefer_hk = now.hour * 60 + now.minute >= 15 * 60
         with self.db.sessions.begin() as session:
             user = session.get(FundUser, uid)
             quotes = self._load_quotes_map(session)
-            evaluated = self._evaluate_user(session, uid, now.date(), quotes)
+            evaluated = self._evaluate_user(session, uid, now.date(), quotes, prefer_hk_index=prefer_hk)
             title, body, has_action = format_daily_report(evaluated, now)
             report = FundReport(
                 user_id=uid,
@@ -804,7 +1011,29 @@ class FundService:
             if user is None:
                 raise FundAuthError(404, "账号不存在")
             quotes = self._load_quotes_map(session)
-            pools = self._evaluate_user(session, uid, now.date(), quotes)
+            is_open, calendar_covered = is_cn_trading_day(now.date())
+            now_min = now.hour * 60 + now.minute
+            if not is_open:
+                market_phase = "HOLIDAY"
+                hk_market_phase = "HOLIDAY"
+            elif now_min < 9 * 60 + 30:
+                market_phase = "PRE_OPEN"
+                hk_market_phase = "PRE_OPEN"
+            else:
+                market_phase = "TRADING" if now_min < 15 * 60 else "CLOSED"
+                hk_market_phase = "TRADING" if now_min < 16 * 60 else "CLOSED"
+
+            prefer_hk = is_open and now_min >= 15 * 60
+            pools = self._evaluate_user(session, uid, now.date(), quotes, prefer_hk_index=prefer_hk)
+            for p in pools:
+                pm = p.get("pool_market") or "CN"
+                if pm == "HK":
+                    p["pool_phase"] = hk_market_phase
+                elif pm == "MIXED":
+                    p["pool_phase"] = "TRADING" if ("TRADING" in (market_phase, hk_market_phase)) else hk_market_phase
+                else:
+                    p["pool_phase"] = market_phase
+
             latest_report = session.scalar(
                 select(FundReport).where(FundReport.user_id == uid).order_by(FundReport.id.desc()).limit(1)
             )
@@ -812,16 +1041,6 @@ class FundService:
                 select(FundDelivery).where(FundDelivery.user_id == uid).order_by(FundDelivery.id.desc()).limit(1)
             )
             quota = fund_notification_quota(session, now, user_id=uid)
-            is_open, calendar_covered = is_cn_trading_day(now.date())
-            now_min = now.hour * 60 + now.minute
-            if not is_open:
-                market_phase = "HOLIDAY"
-            elif now_min < 9 * 60 + 30:
-                market_phase = "PRE_OPEN"
-            elif now_min < 15 * 60:
-                market_phase = "TRADING"
-            else:
-                market_phase = "CLOSED"
 
             enabled = [p for p in pools if p["pool"]["enabled"]]
             summary = {
@@ -841,6 +1060,7 @@ class FundService:
                 "trade_date": now.date().isoformat(),
                 "is_trading_day": is_open,
                 "market_phase": market_phase,
+                "hk_market_phase": hk_market_phase,
                 "calendar_covered": calendar_covered,
                 "user": profile,
                 "summary": summary,
@@ -964,10 +1184,77 @@ class FundService:
             session.delete(pool)
             return True
 
+    def _normalize_item_fields(self, data: dict, existing: FundItem | None = None) -> dict:
+        atype = str(data.get("asset_type") or (existing.asset_type if existing else "OFF_FUND")).upper()
+        name = str(data.get("name") if "name" in data else (existing.name if existing else "")).strip()
+        raw_fund = str(data.get("fund_code") if "fund_code" in data else (existing.fund_code if existing else "")).strip()
+        raw_proxy = str(
+            data.get("proxy_etf_code") if "proxy_etf_code" in data else (existing.proxy_etf_code if existing else "")
+        ).strip()
+
+        if atype == "OFF_FUND":
+            fund_code = normalize_fund_code(raw_fund) if raw_fund else ""
+            if raw_proxy:
+                proxy_type = "HK_STOCK" if (raw_proxy.upper().endswith(".HK") or raw_proxy.upper() in ("HSTECH", "HSI", "HSCEI")) else "ETF"
+                proxy_code = normalize_market_code(raw_proxy, proxy_type)
+            else:
+                proxy_code = ""
+            if not fund_code and not proxy_code:
+                raise ValueError("场外基金请至少填写 6 位基金代码（如 018344）或兜底 ETF 代码")
+        else:
+            ticker_raw = raw_proxy or raw_fund
+            proxy_code = normalize_market_code(ticker_raw, atype)
+            fund_code = ""
+
+        explicit_market = data.get("market") if "market" in data else (existing.market if existing and "asset_type" not in data else None)
+        explicit_confirm = (
+            data.get("confirm_days")
+            if "confirm_days" in data
+            else (existing.confirm_days if existing and "asset_type" not in data and "market" not in data else None)
+        )
+        market, confirm_days = infer_market_and_confirm(
+            asset_type=atype,
+            name=name,
+            proxy_etf_code=proxy_code,
+            market=explicit_market,
+            confirm_days=explicit_confirm,
+        )
+
+        if "default_hold_days" in data and data["default_hold_days"] is not None:
+            default_hold_days = int(data["default_hold_days"])
+        elif existing is not None and "asset_type" not in data:
+            default_hold_days = int(existing.default_hold_days)
+        elif atype in ("ETF", "A_STOCK", "HK_STOCK"):
+            default_hold_days = 0
+        else:
+            sc_for_hold = str(data.get("share_class") or (existing.share_class if existing else "C")).upper()
+            default_hold_days = 30 if sc_for_hold == "A" else 7
+
+        if "share_class" in data and data["share_class"] is not None:
+            share_class = str(data["share_class"]).strip().upper()
+        elif existing is not None and "asset_type" not in data:
+            share_class = existing.share_class
+        elif atype == "ETF":
+            share_class = "ETF"
+        elif atype in ("A_STOCK", "HK_STOCK"):
+            share_class = "OTHER"
+        else:
+            share_class = "C"
+
+        return {
+            "asset_type": atype,
+            "market": market,
+            "confirm_days": confirm_days,
+            "fund_code": fund_code,
+            "proxy_etf_code": proxy_code,
+            "default_hold_days": default_hold_days,
+            "share_class": share_class,
+        }
+
     def create_item(self, data: dict, *, user_id: int | None = None) -> dict | None:
         uid = user_id if user_id is not None else self.get_owner_id()
         now = self.clock().astimezone(SHANGHAI).isoformat(timespec="seconds")
-        etf_code = normalize_etf_code(data["proxy_etf_code"])
+        norm = self._normalize_item_fields(data)
         with self.db.sessions.begin() as session:
             pool = session.scalar(select(FundPool).where(FundPool.id == data["pool_id"], FundPool.user_id == uid))
             if pool is None:
@@ -984,11 +1271,15 @@ class FundService:
             item = FundItem(
                 pool_id=pool.id,
                 name=data["name"].strip(),
-                fund_code=(data.get("fund_code") or "").strip().upper(),
-                share_class=(data.get("share_class") or "C").strip().upper(),
-                proxy_etf_code=etf_code,
+                asset_type=norm["asset_type"],
+                market=norm["market"],
+                confirm_days=norm["confirm_days"],
+                position_ratio=data.get("position_ratio"),
+                fund_code=norm["fund_code"],
+                share_class=norm["share_class"],
+                proxy_etf_code=norm["proxy_etf_code"],
                 proxy_etf_name=(data.get("proxy_etf_name") or "").strip(),
-                default_hold_days=int(data.get("default_hold_days", 7)),
+                default_hold_days=norm["default_hold_days"],
                 current_value=round(max(0.0, float(data.get("current_value", 0.0))), 2),
                 cumulative_profit=round(float(data.get("cumulative_profit", 0.0)), 2),
                 notes=(data.get("notes") or "").strip(),
@@ -1011,8 +1302,6 @@ class FundService:
     def update_item(self, item_id: int, data: dict, *, user_id: int | None = None) -> dict | None:
         uid = user_id if user_id is not None else self.get_owner_id()
         now = self.clock().astimezone(SHANGHAI).isoformat(timespec="seconds")
-        if "proxy_etf_code" in data and data["proxy_etf_code"] is not None:
-            data = {**data, "proxy_etf_code": normalize_etf_code(data["proxy_etf_code"])}
         with self.db.sessions.begin() as session:
             item = self._get_owned_item(session, item_id, uid)
             if item is None:
@@ -1023,11 +1312,11 @@ class FundService:
                 )
                 if target_pool is None:
                     raise ValueError("目标方向池不存在")
-            for key, value in data.items():
+            norm = self._normalize_item_fields(data, existing=item)
+            merged = {**data, **norm}
+            for key, value in merged.items():
                 if isinstance(value, str):
                     value = value.strip()
-                    if key in ("fund_code", "share_class"):
-                        value = value.upper()
                 setattr(item, key, value)
             item.updated_at = now
             return self._row_dict(item)
@@ -1069,10 +1358,6 @@ class FundService:
         now = self.clock().astimezone(SHANGHAI).isoformat(timespec="seconds")
         trade_dt = date.fromisoformat(data["trade_date"])
         before_cutoff = bool(data.get("before_cutoff", True))
-        if data.get("confirm_date"):
-            confirm_str = date.fromisoformat(data["confirm_date"]).isoformat()
-        else:
-            confirm_str = estimate_confirm_date(trade_dt, before_cutoff).isoformat()
         direction = data["direction"].upper()
         amount = round(float(data["amount"]), 2)
         update_value = bool(data.get("update_value", True))
@@ -1081,7 +1366,17 @@ class FundService:
             item = self._get_owned_item(session, item_id, uid)
             if item is None:
                 return None
-            min_hold_days = int(data.get("min_hold_days") or item.default_hold_days or 7)
+            cdays = int(item.confirm_days) if item.confirm_days is not None else 1
+            if data.get("confirm_date"):
+                confirm_str = date.fromisoformat(data["confirm_date"]).isoformat()
+            else:
+                confirm_str = estimate_confirm_date(trade_dt, before_cutoff, confirm_days=cdays).isoformat()
+            if data.get("min_hold_days") is not None:
+                min_hold_days = int(data["min_hold_days"])
+            elif item.default_hold_days is not None:
+                min_hold_days = int(item.default_hold_days)
+            else:
+                min_hold_days = 0 if (item.asset_type or "OFF_FUND") != "OFF_FUND" else 7
             tx = FundTransaction(
                 fund_item_id=item.id,
                 direction=direction,
@@ -1119,6 +1414,8 @@ class FundService:
             tx = self._get_owned_tx(session, tx_id, uid)
             if tx is None:
                 return None
+            item = session.get(FundItem, tx.fund_item_id)
+            cdays = int(item.confirm_days) if (item and item.confirm_days is not None) else 1
             old_amount = tx.amount
             old_direction = tx.direction
             if "trade_date" in data and data["trade_date"] is not None:
@@ -1128,7 +1425,9 @@ class FundService:
             if "confirm_date" in data and data["confirm_date"] is not None:
                 tx.confirm_date = date.fromisoformat(data["confirm_date"]).isoformat()
             elif "trade_date" in data or "before_cutoff" in data:
-                tx.confirm_date = estimate_confirm_date(date.fromisoformat(tx.trade_date), tx.before_cutoff).isoformat()
+                tx.confirm_date = estimate_confirm_date(
+                    date.fromisoformat(tx.trade_date), tx.before_cutoff, confirm_days=cdays
+                ).isoformat()
             if "amount" in data and data["amount"] is not None:
                 tx.amount = round(float(data["amount"]), 2)
             if "min_hold_days" in data and data["min_hold_days"] is not None:

@@ -982,6 +982,14 @@ label small {
   background: #f1f5f9;
   color: #334155;
 }
+.fd-phase.hk {
+  background: #ecfeff;
+  color: #0e7490;
+}
+.fd-phase.official {
+  background: #ecfdf5;
+  color: #047857;
+}
 .fd-pulse {
   width: 6px;
   height: 6px;
@@ -1313,6 +1321,145 @@ label small {
 }
 .fd-actionStrip.warn strong {
   color: #c2410c;
+}
+.fd-actionStrip.hk {
+  background: #ecfeff;
+  border-color: #a5f3fc;
+}
+.fd-actionStrip.hk strong {
+  color: #0e7490;
+}
+.fd-mktPill {
+  display: inline-block;
+  margin-left: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #ecfeff;
+  color: #0e7490;
+  border: 1px solid #a5f3fc;
+  vertical-align: 1px;
+}
+.fd-etfSubRow {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+  min-width: 0;
+}
+.fd-etfSubRow > span:first-child {
+  margin-top: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fd-kindTag {
+  flex: 0 0 auto;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  line-height: 1.35;
+}
+.fd-kindTag.official {
+  background: #d1fae5;
+  color: #047857;
+}
+.fd-kindTag.est {
+  background: #e0e7ff;
+  color: #3730a3;
+}
+.fd-kindTag.hk {
+  background: #cffafe;
+  color: #0e7490;
+}
+.fd-kindTag.stock {
+  background: #fef3c7;
+  color: #92400e;
+}
+.fd-kindTag.etf {
+  background: #f1f5f9;
+  color: #475569;
+}
+.fd-lookupBox {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.fd-lookupBox input {
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.fd-lookupMsg {
+  font-size: 12px;
+  color: #047857;
+  margin: 0 0 8px;
+}
+.fd-lookupList {
+  display: grid;
+  gap: 5px;
+  margin-bottom: 10px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.fd-lookupHit {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  text-align: left;
+}
+.fd-lookupHit:hover {
+  background: #eff6ff;
+  border-color: #93c5fd;
+}
+.fd-lookupHit strong {
+  display: block;
+  font-size: 13px;
+  color: #0f172a;
+}
+.fd-lookupHit span {
+  display: block;
+  font-size: 11px;
+  color: #64748b;
+}
+.fd-lookupHit em {
+  flex: 0 0 auto;
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 700;
+  color: #1d4ed8;
+  background: #dbeafe;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+.fd-typeSeg {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  margin-bottom: 12px;
+}
+.fd-typeSeg button {
+  min-height: 34px;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 650;
+}
+.fd-typeSeg button.active {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
 }
 
 /* 10-Block 4-Zone Discipline Layer Ruler */

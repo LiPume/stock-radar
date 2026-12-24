@@ -21,7 +21,13 @@ from backend.app.funds.engine import (
     evaluate_pool,
 )
 from backend.app.funds.notifications import deliver_fund_message, format_daily_report
-from backend.app.funds.quotes import fetch_etf_snapshots, normalize_etf_code
+from backend.app.funds.quotes import (
+    compute_off_fund_snapshot,
+    fetch_etf_snapshots,
+    normalize_etf_code,
+    normalize_fund_code,
+    normalize_market_code,
+)
 from backend.app.funds.service import FundService
 from backend.app.main import create_app
 from scripts.market_probe import SHANGHAI
@@ -715,6 +721,170 @@ class FundApiIsolationTest(unittest.TestCase):
             me = c2.get("/api/v1/funds/auth/me", headers=hdr_a)
             self.assertEqual(me.status_code, 200)
             self.assertEqual(me.json()["data"]["user"]["nickname"], "用户A")
+
+    def test_multi_asset_codes_t2_settlement_holdings_penetration_and_hk_1600_close(self):
+        # 1) Multi-asset code normalization
+        self.assertEqual(normalize_fund_code("018344.OF"), "018344")
+        self.assertEqual(normalize_market_code("018344", "OFF_FUND"), "018344.OF")
+        self.assertEqual(normalize_market_code("600519", "A_STOCK"), "600519.SH")
+        self.assertEqual(normalize_market_code("300750", "A_STOCK"), "300750.SZ")
+        self.assertEqual(normalize_market_code("430047", "A_STOCK"), "430047.BJ")
+        self.assertEqual(normalize_market_code("700", "HK_STOCK"), "00700.HK")
+        self.assertEqual(normalize_market_code("HSTECH", "HK_STOCK"), "HSTECH.HK")
+
+        # 2) T+1 vs T+2 vs T+0 confirmation rules for 2026-12-21 (Monday)
+        mon = date(2026, 12, 21)
+        self.assertEqual(estimate_confirm_date(mon, True, confirm_days=1), date(2026, 12, 22))
+        self.assertEqual(estimate_confirm_date(mon, False, confirm_days=1), date(2026, 12, 23))
+        self.assertEqual(estimate_confirm_date(mon, True, confirm_days=2), date(2026, 12, 23))
+        self.assertEqual(estimate_confirm_date(mon, False, confirm_days=2), date(2026, 12, 24))
+        self.assertEqual(estimate_confirm_date(mon, True, confirm_days=0), date(2026, 12, 21))
+
+        # On-exchange T+0 (min_hold_days=0) is immediately eligible without 7-day lock
+        elig_etf = evaluate_lot_eligibility(date(2026, 12, 24), 0, date(2026, 12, 24), confirm_days=0)
+        self.assertTrue(elig_etf["eligible"])
+        # T+2 QDII confirmed 12-23: on 12-28 (Mon), redeem confirms 12-30 (Wed) -> 7 days -> eligible!
+        elig_qdii = evaluate_lot_eligibility(date(2026, 12, 23), 7, date(2026, 12, 28), confirm_days=2)
+        self.assertTrue(elig_qdii["eligible"])
+        self.assertEqual(elig_qdii["held_days"], 7)
+
+        # 3) Off-exchange fund valuation: intraday holdings penetration -> evening Official NAV
+        holdings_018344 = {
+            "fund_code": "018344",
+            "total_fund_ratio_pct": 90.95,
+            "total_stock_ratio_pct": 1.48,
+            "stock_ratio_pct": 2.53,
+            "holdings": [
+                {"code": "562500.SH", "name": "华夏中证机器人ETF", "ratio": 90.95, "kind": "fund"},
+                {"code": "300124.SZ", "name": "汇川技术", "ratio": 1.48, "kind": "stock"},
+            ],
+        }
+        market_quotes = {
+            "562500.SH": _quote("562500.SH", 0.922, 5.25),
+            "300124.SZ": _quote("300124.SZ", 60.0, 2.00),
+            "HSTECH.HK": _quote("HSTECH.HK", 3621.78, 0.81),
+        }
+        # Intraday 14:35 (today's NAV not out yet -> latest nav is yesterday 12-23)
+        intraday_snap = compute_off_fund_snapshot(
+            fund_code="018344",
+            name="华夏中证机器人联接",
+            market="CN",
+            proxy_etf_code="562500.SH",
+            position_ratio=None,
+            official_nav={"nav_date": "2026-12-23", "unit_nav": 1.0752, "prev_nav": 1.1054, "change_pct": -2.73},
+            holdings=holdings_018344,
+            underlying_quotes=market_quotes,
+            now=datetime(2026, 12, 24, 14, 35, tzinfo=SHANGHAI),
+            is_trading_day=True,
+        )
+        self.assertEqual(intraday_snap["quote_kind"], "HOLDINGS_EST")
+        # 5.25 * 0.9095 + 2.0 * (2.53/100) = ~4.825%, strictly lower than naive ETF +5.25%
+        self.assertGreater(intraday_snap["change_pct"], 4.7)
+        self.assertLess(intraday_snap["change_pct"], 4.95)
+
+        # Evening 21:35 (today's official NAV 12-24 published -> switches to exact OFFICIAL_NAV!)
+        evening_snap = compute_off_fund_snapshot(
+            fund_code="018344",
+            name="华夏中证机器人联接",
+            market="CN",
+            proxy_etf_code="562500.SH",
+            position_ratio=None,
+            official_nav={"nav_date": "2026-12-24", "unit_nav": 1.1248, "prev_nav": 1.0752, "change_pct": 4.61},
+            holdings=holdings_018344,
+            underlying_quotes=market_quotes,
+            now=datetime(2026, 12, 24, 21, 35, tzinfo=SHANGHAI),
+            is_trading_day=True,
+        )
+        self.assertEqual(evening_snap["quote_kind"], "OFFICIAL_NAV")
+        self.assertEqual(evening_snap["price"], 1.1248)
+        self.assertEqual(evening_snap["change_pct"], 4.61)
+
+        # HK QDII fund tracks HK index HSTECH.HK through 16:00 close
+        hk_snap = compute_off_fund_snapshot(
+            fund_code="013403",
+            name="华夏恒生科技联接C",
+            market="HK",
+            proxy_etf_code="513180.SH",
+            position_ratio=0.9439,
+            official_nav={"nav_date": "2026-12-23", "unit_nav": 0.5847, "prev_nav": 0.5775, "change_pct": 1.25},
+            holdings=None,
+            underlying_quotes=market_quotes,
+            now=datetime(2026, 12, 24, 15, 30, tzinfo=SHANGHAI),
+            is_trading_day=True,
+        )
+        self.assertEqual(hk_snap["quote_kind"], "HOLDINGS_EST")
+        self.assertAlmostEqual(hk_snap["change_pct"], round(0.81 * 0.9439, 4), places=3)
+
+        # 4) Service multi-session phases (15:20 CN closed / HK trading -> 16:10 HK close -> 21:35 official NAV)
+        clock_now = datetime(2026, 12, 24, 15, 20, tzinfo=SHANGHAI)
+        nav_ready = {"flag": False}
+
+        def fake_nav(code, _now):
+            if nav_ready["flag"]:
+                return {"fund_code": code, "nav_date": "2026-12-24", "unit_nav": 1.1248, "prev_nav": 1.0752, "change_pct": 4.61, "provider": "eastmoney-nav"}
+            return {"fund_code": code, "nav_date": "2026-12-23", "unit_nav": 1.0752, "prev_nav": 1.1054, "change_pct": -2.73, "provider": "eastmoney-nav"}
+
+        def fake_holdings(code, _now):
+            return holdings_018344 if code == "018344" else None
+
+        svc = FundService(
+            FundDB("sqlite:///:memory:"),
+            nav_fetcher=fake_nav,
+            holdings_fetcher=fake_holdings,
+            asset_lookup=lambda q: [{"asset_type": "HK_STOCK", "name": "腾讯控股", "fund_code": "", "proxy_etf_code": "00700.HK", "proxy_etf_name": "腾讯控股", "share_class": "OTHER", "market": "HK", "confirm_days": 0, "default_hold_days": 0, "position_ratio": None, "badge": "港股 · 16:00收"}],
+            clock=lambda: clock_now,
+            scheduler_enabled=False,
+        )
+        # Patch default market fetcher in quotes module so multi-asset pipeline runs offline
+        with patch.object(
+            svc,
+            "quote_fetcher",
+            side_effect=lambda syms, _now: {s: market_quotes.get(s, _quote(s, 1.0, 1.0)) for s in syms},
+        ):
+            svc._uses_custom_quote_fetcher = False
+            svc.start()
+            try:
+                # Can create OFF_FUND with ONLY 6-digit fund_code (no proxy_etf_code required!), A_STOCK & HK_STOCK
+                p_id = svc.dashboard()["pools"][2]["pool"]["id"]
+                created_off = svc.create_item({"pool_id": p_id, "name": "主动基金", "asset_type": "OFF_FUND", "fund_code": "005827"})
+                self.assertEqual(created_off["proxy_etf_code"], "")
+                self.assertEqual(created_off["confirm_days"], 1)
+
+                created_hk = svc.create_item({"pool_id": p_id, "name": "腾讯控股", "asset_type": "HK_STOCK", "proxy_etf_code": "00700"})
+                self.assertEqual(created_hk["proxy_etf_code"], "00700.HK")
+                self.assertEqual(created_hk["market"], "HK")
+                self.assertEqual(created_hk["confirm_days"], 0)
+                self.assertEqual(created_hk["default_hold_days"], 0)
+
+                tx_hk = svc.add_transaction(created_hk["id"], {"direction": "BUY", "trade_date": "2026-12-24", "amount": 500.0})
+                self.assertEqual(tx_hk["confirm_date"], "2026-12-24")
+                self.assertEqual(tx_hk["min_hold_days"], 0)
+
+                # At 15:20: CN is CLOSED, HK is TRADING!
+                dash_1520 = svc.refresh_quotes()
+                self.assertEqual(dash_1520["market_phase"], "CLOSED")
+                self.assertEqual(dash_1520["hk_market_phase"], "TRADING")
+                self.assertEqual(dash_1520["pools"][0]["pool_phase"], "CLOSED")
+                self.assertEqual(dash_1520["pools"][1]["pool_market"], "HK")
+                self.assertEqual(dash_1520["pools"][1]["pool_phase"], "TRADING")
+                self.assertEqual(dash_1520["pools"][0]["items"][0]["quote"]["quote_kind"], "HOLDINGS_EST")
+
+                # At 16:10: HK closes & scheduled_hk_close_refresh updates HK items cleanly
+                clock_now = datetime(2026, 12, 24, 16, 10, tzinfo=SHANGHAI)
+                dash_1610 = svc.scheduled_hk_close_refresh()
+                self.assertEqual(dash_1610["hk_market_phase"], "CLOSED")
+                self.assertEqual(dash_1610["pools"][1]["pool_phase"], "CLOSED")
+
+                # At 21:35: Official NAV published -> scheduled_official_nav_refresh locks in OFFICIAL_NAV (+4.61%)!
+                nav_ready["flag"] = True
+                clock_now = datetime(2026, 12, 24, 21, 35, tzinfo=SHANGHAI)
+                dash_2135 = svc.scheduled_official_nav_refresh()
+                hx_item = dash_2135["pools"][0]["items"][0]
+                self.assertEqual(hx_item["quote"]["quote_kind"], "OFFICIAL_NAV")
+                self.assertEqual(hx_item["quote"]["change_pct"], 4.61)
+                self.assertEqual(hx_item["quote"]["price"], 1.1248)
+            finally:
+                svc.stop()
 
 
 if __name__ == "__main__":

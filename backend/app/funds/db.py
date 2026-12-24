@@ -193,9 +193,13 @@ class FundItem(FundBase):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     pool_id: Mapped[int] = mapped_column(ForeignKey("fund_pools.id", ondelete="CASCADE"), index=True)
     name: Mapped[str] = mapped_column(String(120))
+    asset_type: Mapped[str] = mapped_column(String(16), default="OFF_FUND")  # OFF_FUND | ETF | A_STOCK | HK_STOCK
+    market: Mapped[str] = mapped_column(String(8), default="CN")  # CN (15:00) | HK (16:00)
+    confirm_days: Mapped[int] = mapped_column(Integer, default=1)  # 1=T+1 | 2=T+2(QDII) | 0=T+0(场内)
+    position_ratio: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     fund_code: Mapped[str] = mapped_column(String(32), default="")
     share_class: Mapped[str] = mapped_column(String(16), default="C")
-    proxy_etf_code: Mapped[str] = mapped_column(String(24))
+    proxy_etf_code: Mapped[str] = mapped_column(String(24), default="")
     proxy_etf_name: Mapped[str] = mapped_column(String(120), default="")
     default_hold_days: Mapped[int] = mapped_column(Integer, default=7)
     current_value: Mapped[float] = mapped_column(Float, default=0.0)
@@ -225,7 +229,7 @@ class FundTransaction(FundBase):
 
 
 class FundQuote(FundBase):
-    """Global shared ETF quote cache across all users."""
+    """Global shared quote/NAV cache across all users (keyed by symbol like 018344.OF, 562500.SH, 00700.HK)."""
 
     __tablename__ = "fund_quotes"
 
@@ -238,9 +242,26 @@ class FundQuote(FundBase):
     low_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     change_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     quote_time: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    quote_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    quote_kind: Mapped[str] = mapped_column(String(24), default="MARKET")  # OFFICIAL_NAV | HOLDINGS_EST | PROXY_EST | MARKET
+    detail: Mapped[str] = mapped_column(String(200), default="")
     provider: Mapped[str] = mapped_column(String(32), default="")
     fetched_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class FundHoldingsCache(FundBase):
+    """Cached quarterly portfolio holdings for off-exchange funds (used for intraday penetration valuation)."""
+
+    __tablename__ = "fund_holdings_cache"
+
+    fund_code: Mapped[str] = mapped_column(String(16), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), default="")
+    total_fund_ratio_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    total_stock_ratio_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stock_ratio_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    holdings_json: Mapped[list] = mapped_column(JSON, default=list)
+    fetched_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
 
 
 class FundReport(FundBase):
@@ -329,8 +350,68 @@ class FundDB:
             connection.exec_driver_sql("PRAGMA journal_mode=WAL")
         FundBase.metadata.create_all(self.engine)
         self._migrate_legacy_schema(now=now)
+        self._migrate_v3_multi_asset()
         if seed:
             self.seed_defaults(now=now)
+
+    def _migrate_v3_multi_asset(self) -> None:
+        """Losslessly add multi-asset, market session (CN/HK), T+1/T+2 and official NAV columns."""
+        hk_etfs = {
+            "513180.SH", "513130.SH", "513330.SH", "513010.SH", "159740.SZ",
+            "513060.SH", "513050.SH", "513120.SH", "513090.SH", "159792.SZ",
+            "513660.SH", "159920.SZ", "513190.SH", "513230.SH",
+        }
+        hk_keywords = ("恒生", "恒科", "港股", "H股", "香港", "QDII")
+
+        with self.engine.begin() as conn:
+            item_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(fund_items)").fetchall()}
+            quote_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(fund_quotes)").fetchall()}
+
+            added_item_meta = False
+            if "asset_type" not in item_cols:
+                conn.exec_driver_sql("ALTER TABLE fund_items ADD COLUMN asset_type VARCHAR(16) NOT NULL DEFAULT 'OFF_FUND'")
+                added_item_meta = True
+            if "market" not in item_cols:
+                conn.exec_driver_sql("ALTER TABLE fund_items ADD COLUMN market VARCHAR(8) NOT NULL DEFAULT 'CN'")
+                added_item_meta = True
+            if "confirm_days" not in item_cols:
+                conn.exec_driver_sql("ALTER TABLE fund_items ADD COLUMN confirm_days INTEGER NOT NULL DEFAULT 1")
+                added_item_meta = True
+            if "position_ratio" not in item_cols:
+                conn.exec_driver_sql("ALTER TABLE fund_items ADD COLUMN position_ratio FLOAT")
+
+            if "quote_date" not in quote_cols:
+                conn.exec_driver_sql("ALTER TABLE fund_quotes ADD COLUMN quote_date VARCHAR(16)")
+            if "quote_kind" not in quote_cols:
+                conn.exec_driver_sql("ALTER TABLE fund_quotes ADD COLUMN quote_kind VARCHAR(24) NOT NULL DEFAULT 'MARKET'")
+            if "detail" not in quote_cols:
+                conn.exec_driver_sql("ALTER TABLE fund_quotes ADD COLUMN detail VARCHAR(200) NOT NULL DEFAULT ''")
+
+            if added_item_meta:
+                rows = conn.exec_driver_sql(
+                    "SELECT id, name, share_class, proxy_etf_code FROM fund_items"
+                ).fetchall()
+                for row_id, name, share_class, proxy_code in rows:
+                    sc = (share_class or "C").upper()
+                    pc = (proxy_code or "").upper()
+                    nm = name or ""
+                    if sc == "ETF":
+                        atype = "ETF"
+                        market = "CN"
+                        cdays = 0
+                    elif pc.endswith(".HK"):
+                        atype = "HK_STOCK"
+                        market = "HK"
+                        cdays = 0
+                    else:
+                        atype = "OFF_FUND"
+                        is_hk = pc in hk_etfs or any(k in nm for k in hk_keywords)
+                        market = "HK" if is_hk else "CN"
+                        cdays = 2 if is_hk else 1
+                    conn.exec_driver_sql(
+                        "UPDATE fund_items SET asset_type=?, market=?, confirm_days=? WHERE id=?",
+                        (atype, market, cdays, row_id),
+                    )
 
     def _migrate_legacy_schema(self, *, now: datetime | None = None) -> None:
         """Losslessly upgrade v1 single-user `fund_radar.db` to multi-user + custom rules.
@@ -570,6 +651,9 @@ class FundDB:
             hx_hstech = FundItem(
                 pool_id=hstech.id,
                 name="华夏恒生科技联接",
+                asset_type="OFF_FUND",
+                market="HK",
+                confirm_days=2,
                 fund_code="",
                 share_class="A",
                 proxy_etf_code="513180.SH",
@@ -577,7 +661,7 @@ class FundDB:
                 default_hold_days=7,
                 current_value=50.0,
                 cumulative_profit=0.0,
-                notes="现有约 50 元 A 类（等满 30 天免赎回费清掉），后续大跌改买 C 类",
+                notes="现有约 50 元 A 类（等满 30 天免赎回费清掉），后续大跌改买 C 类；港股 16:00 收盘，QDII T+2 确认",
                 sort_order=1,
             )
             js_soft = FundItem(

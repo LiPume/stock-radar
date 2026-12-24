@@ -75,11 +75,15 @@ class PoolPatch(FundPayload):
 class FundItemCreate(FundPayload):
     pool_id: int = Field(ge=1)
     name: str = Field(min_length=1, max_length=120)
+    asset_type: Literal["OFF_FUND", "ETF", "A_STOCK", "HK_STOCK"] = "OFF_FUND"
+    market: Literal["CN", "HK"] | None = None
+    confirm_days: int | None = Field(default=None, ge=0, le=5)
+    position_ratio: float | None = Field(default=None, gt=0.05, le=1.2)
     fund_code: str = Field(default="", max_length=32)
     share_class: Literal["A", "C", "ETF", "OTHER"] = "C"
-    proxy_etf_code: str = Field(min_length=6, max_length=16)
+    proxy_etf_code: str = Field(default="", max_length=16)
     proxy_etf_name: str = Field(default="", max_length=120)
-    default_hold_days: int = Field(default=7, ge=0, le=365)
+    default_hold_days: int | None = Field(default=None, ge=0, le=365)
     current_value: float = Field(default=0.0, ge=0, le=10_000_000)
     cumulative_profit: float = Field(default=0.0, ge=-10_000_000, le=10_000_000)
     notes: str = Field(default="", max_length=500)
@@ -89,9 +93,13 @@ class FundItemCreate(FundPayload):
 class FundItemPatch(FundPayload):
     pool_id: int | None = Field(default=None, ge=1)
     name: str | None = Field(default=None, min_length=1, max_length=120)
+    asset_type: Literal["OFF_FUND", "ETF", "A_STOCK", "HK_STOCK"] | None = None
+    market: Literal["CN", "HK"] | None = None
+    confirm_days: int | None = Field(default=None, ge=0, le=5)
+    position_ratio: float | None = Field(default=None, gt=0.05, le=1.2)
     fund_code: str | None = Field(default=None, max_length=32)
     share_class: Literal["A", "C", "ETF", "OTHER"] | None = None
-    proxy_etf_code: str | None = Field(default=None, min_length=6, max_length=16)
+    proxy_etf_code: str | None = Field(default=None, max_length=16)
     proxy_etf_name: str | None = Field(default=None, max_length=120)
     default_hold_days: int | None = Field(default=None, ge=0, le=365)
     current_value: float | None = Field(default=None, ge=0, le=10_000_000)
@@ -224,6 +232,10 @@ def create_fund_router(require_fund_user, envelope) -> APIRouter:
     @authed.get("/presets")
     def presets(request: Request):
         return envelope(request, RULE_PRESETS)
+
+    @authed.get("/lookup")
+    def lookup(request: Request, q: str = Query(min_length=1, max_length=40)):
+        return envelope(request, svc(request).lookup_assets(q))
 
     @authed.get("/account/export")
     def export_data(request: Request, user_id: int = Depends(require_fund_user)):

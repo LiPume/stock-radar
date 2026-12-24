@@ -131,13 +131,21 @@ def format_daily_report(evaluated_pools: list[dict], now: datetime) -> tuple[str
                 continue
             q = item["quote"]
             tag = f"{item['name']}（{item['fund_code']}）" if item["fund_code"] else item["name"]
+            kind_badge = ""
+            if q.get("quote_kind") == "OFFICIAL_NAV":
+                kind_badge = "〔正式净值〕"
+            elif q.get("quote_kind") == "HOLDINGS_EST":
+                kind_badge = f"〔{q['detail']}〕" if q.get("detail") else "〔穿透估值〕"
+            elif item.get("market") == "HK":
+                kind_badge = "〔港股16:00收〕"
             if q["ok"]:
+                price_fmt = f"{q['price']:.4f}" if q.get("quote_kind") == "OFFICIAL_NAV" else f"{q['price']:.3f}"
                 etf_lines.append(
-                    f"- {tag} → 盯 `{q['etf_code']}` {q['name']}：现价 **{q['price']:.3f}**，涨跌 **{q['change_pct']:+.2f}%**（持仓 {item['current_value']:.0f} 元）"
+                    f"- {tag}{kind_badge} → `{q['etf_code']}`：现价 **{price_fmt}**，涨跌 **{q['change_pct']:+.2f}%**（持仓 {item['current_value']:.0f} 元）"
                 )
             else:
                 etf_lines.append(
-                    f"- {tag} → 盯 `{q['etf_code']}`：⚠️ 行情异常（{q['error'] or '暂无数据'}，持仓 {item['current_value']:.0f} 元）"
+                    f"- {tag} → `{q['etf_code']}`：⚠️ 行情异常（{q['error'] or '暂无数据'}，持仓 {item['current_value']:.0f} 元）"
                 )
         if etf_lines:
             lines.append("\n".join(etf_lines))

@@ -8,6 +8,7 @@ import {
   money,
   signedMoney,
   signedPct,
+  type AssetType,
   type BuyTier,
   type FundDashboardData,
   type FundHistoryData,
@@ -15,6 +16,8 @@ import {
   type FundPoolView,
   type FundSettings,
   type FundTx,
+  type LookupAssetItem,
+  type MarketSession,
   type PoolRules,
   type SellTier,
 } from './fundApi'
@@ -62,9 +65,17 @@ const syncForm = reactive({ current_value: 0, cumulative_profit: 0 })
 
 const itemOpen = ref(false)
 const itemEditing = ref<FundItemView | null>(null)
+const lookupQuery = ref('')
+const lookupBusy = ref(false)
+const lookupHits = ref<LookupAssetItem[]>([])
+const lookupMsg = ref('')
 const itemForm = reactive({
   pool_id: 0,
   name: '',
+  asset_type: 'OFF_FUND' as AssetType,
+  market: 'CN' as MarketSession,
+  confirm_days: 1,
+  position_ratio: null as number | null,
   fund_code: '',
   share_class: 'C' as 'A' | 'C' | 'ETF' | 'OTHER',
   proxy_etf_code: '',
@@ -118,12 +129,25 @@ const settingsForm = reactive<FundSettings>({
 
 const todayDate = computed(() => data.value?.trade_date || new Date().toISOString().slice(0, 10))
 const phase = computed(() => data.value?.market_phase || (data.value?.is_trading_day ? 'TRADING' : 'HOLIDAY'))
+const hkPhase = computed(() => data.value?.hk_market_phase || phase.value)
 const isClosed = computed(() => phase.value === 'CLOSED' || phase.value === 'HOLIDAY')
+const hasHkPool = computed(() =>
+  (data.value?.pools || []).some((p) => p.pool_market === 'HK' || p.pool_market === 'MIXED'),
+)
+const hasTodayOfficialNav = computed(() =>
+  (data.value?.pools || []).some((p) =>
+    p.items.some((i) => i.enabled && i.quote.quote_kind === 'OFFICIAL_NAV' && i.quote.quote_date === todayDate.value),
+  ),
+)
 const activePool = computed(() => data.value?.pools[activeIndex.value] ?? data.value?.pools[0] ?? null)
 
 const phaseBadge = computed(() => {
   if (phase.value === 'TRADING') return { cls: 'live', text: `盘中 · ${data.value?.settings.report_time || '14:35'} 提醒` }
-  if (phase.value === 'CLOSED') return { cls: 'closed', text: '已收盘 · 明日操作' }
+  if (phase.value === 'CLOSED' && hkPhase.value === 'TRADING' && hasHkPool.value) {
+    return { cls: 'hk', text: 'A股已收 · 港股16:00收' }
+  }
+  if (phase.value === 'CLOSED' && hasTodayOfficialNav.value) return { cls: 'official', text: '已收盘 · 正式净值' }
+  if (phase.value === 'CLOSED') return { cls: 'closed', text: '已收盘 · 晚间同步净值' }
   if (phase.value === 'PRE_OPEN') return { cls: 'pre', text: '盘前 · 待开盘' }
   return { cls: 'closed', text: '休市 · 上日收盘' }
 })
@@ -203,13 +227,58 @@ function layerBlockFill(idx: number, currentLayers: number): string {
   return `${(fill * 100).toFixed(0)}%`
 }
 
+function poolIsHkLiveAfterCn(entry: FundPoolView): boolean {
+  return (entry.pool_market === 'HK' || entry.pool_market === 'MIXED') && phase.value === 'CLOSED' && hkPhase.value === 'TRADING'
+}
+
+function poolIsClosed(entry: FundPoolView): boolean {
+  const p = entry.pool_phase || phase.value
+  return p === 'CLOSED' || p === 'HOLIDAY'
+}
+
+function formatItemPrice(item: FundItemView): string {
+  const p = item.quote.price
+  if (p == null) return '—'
+  if (item.quote.quote_kind === 'OFFICIAL_NAV' || item.quote.quote_kind === 'HOLDINGS_EST') return p.toFixed(4)
+  if (item.asset_type === 'A_STOCK' || item.asset_type === 'HK_STOCK') return p.toFixed(2)
+  return p.toFixed(3)
+}
+
+function itemTag(item: FundItemView): { cls: string; text: string } | null {
+  if (item.quote.ok && item.quote.quote_kind === 'OFFICIAL_NAV') return { cls: 'official', text: '正式净值' }
+  if (item.quote.ok && item.quote.quote_kind === 'HOLDINGS_EST') {
+    const pctMatch = item.quote.detail?.match(/(\d+)%/)
+    return { cls: 'est', text: pctMatch ? `穿透${pctMatch[1]}%` : '穿透估值' }
+  }
+  if (item.asset_type === 'HK_STOCK') return { cls: 'hk', text: '港股' }
+  if (item.asset_type === 'A_STOCK') return { cls: 'stock', text: 'A股' }
+  if (item.asset_type === 'ETF') return { cls: 'etf', text: '场内ETF' }
+  if (item.market === 'HK') return { cls: 'hk', text: '港T+2' }
+  return null
+}
+
+function itemSubCode(item: FundItemView): string {
+  if (item.asset_type === 'OFF_FUND') {
+    const code = item.fund_code || item.proxy_etf_code.split('.')[0]
+    const tTag = item.confirm_days === 2 ? 'T+2' : 'T+1'
+    return `${code} · ${item.share_class}类 · ${tTag}`
+  }
+  const ticker = (item.proxy_etf_code || item.quote_key).replace(/\.(SH|SZ|BJ|HK)$/, '')
+  return ticker
+}
+
 function compactAction(entry: FundPoolView): { cls: string; title: string; sub: string } {
   const dec = entry.decision
   const m = entry.metrics
   if (dec.action === 'DATA_UNAVAILABLE') {
-    return { cls: 'warn', title: entry.items.length ? '行情暂缺' : '尚未添加基金', sub: entry.items.length ? '点右上角刷新' : '点下方 + 加基金' }
+    return { cls: 'warn', title: entry.items.length ? '行情暂缺' : '尚未添加标的', sub: entry.items.length ? '点右上角刷新' : '点下方 + 加标的' }
   }
-  if (isClosed.value) {
+  if (poolIsHkLiveAfterCn(entry)) {
+    const todayPnl = m.est_today_profit
+    const pnlText = Math.abs(todayPnl) < 0.005 ? '港股交易中 · ¥0.00' : `港股交易中 · ${signedMoney(todayPnl)}`
+    return { cls: 'hk', title: pnlText, sub: '16:10按港股收盘结算' }
+  }
+  if (poolIsClosed(entry)) {
     const todayPnl = m.est_today_profit
     const pnlText =
       Math.abs(todayPnl) < 0.005
@@ -217,12 +286,19 @@ function compactAction(entry: FundPoolView): { cls: string; title: string; sub: 
         : todayPnl > 0
           ? `今日赚 +¥${money(todayPnl)}`
           : `今日亏 -¥${money(Math.abs(todayPnl))}`
+    const hasOfficial = entry.items.some(
+      (i) => i.enabled && i.quote.quote_kind === 'OFFICIAL_NAV' && i.quote.quote_date === todayDate.value,
+    )
     const refHint =
       dec.action === 'TAKE_PROFIT_25'
         ? '已达保收益线·明早留意'
-        : dec.action === 'BUY_DIP' || dec.action === 'SELL_RALLY'
-          ? `收盘参照：${dec.suggested_layers_text}`
-          : '15:00 已截止下单'
+        : hasOfficial
+          ? '已按正式净值结算'
+          : dec.action === 'BUY_DIP' || dec.action === 'SELL_RALLY'
+            ? `收盘参照：${dec.suggested_layers_text}`
+            : entry.pool_market === 'HK'
+              ? '港股16:00已收盘'
+              : '15:00 已截止下单'
     return { cls: pnlClass(todayPnl), title: pnlText, sub: refHint }
   }
   if (dec.action === 'TAKE_PROFIT_25') {
@@ -306,10 +382,21 @@ function shouldAutoRefresh(d: FundDashboardData): boolean {
   const allItems = d.pools.flatMap((p) => p.items.filter((i) => i.enabled))
   if (!allItems.length) return false
   if (allItems.some((i) => !i.quote.ok)) return true
-  if (d.market_phase === 'TRADING') return true
+  if (d.market_phase === 'TRADING' || d.hk_market_phase === 'TRADING') return true
   if (d.market_phase === 'CLOSED') {
-    const cutoff = `${d.trade_date}T15:00:00`
-    return allItems.some((i) => !i.quote.fetched_at || i.quote.fetched_at.slice(0, 19) < cutoff)
+    const cnCutoff = `${d.trade_date}T15:00:00`
+    const hkCutoff = `${d.trade_date}T16:00:00`
+    const nowTime = d.as_of.slice(11, 16)
+    return allItems.some((i) => {
+      const f = i.quote.fetched_at ? i.quote.fetched_at.slice(0, 19) : ''
+      if (!f) return true
+      if (i.market === 'HK' && d.hk_market_phase === 'CLOSED' && f < hkCutoff) return true
+      if (i.market !== 'HK' && f < cnCutoff) return true
+      if (nowTime >= '21:00' && i.asset_type === 'OFF_FUND' && i.fund_code && i.quote.quote_kind !== 'OFFICIAL_NAV') {
+        return true
+      }
+      return false
+    })
   }
   return false
 }
@@ -393,13 +480,19 @@ function openNewTx(pool: FundPoolView, item: FundItemView, direction: 'BUY' | 'S
   txPool.value = pool
   txItem.value = item
   txEditing.value = null
+  const defaultHold =
+    item.asset_type !== 'OFF_FUND'
+      ? 0
+      : item.share_class === 'A'
+        ? 30
+        : item.default_hold_days ?? 7
   Object.assign(txForm, {
     direction,
     trade_date: todayDate.value,
     before_cutoff: true,
     confirm_date: '',
     amount: direction === 'BUY' ? pool.pool.layer_amount : Math.min(pool.pool.layer_amount, item.eligible_sell_amount || pool.pool.layer_amount),
-    min_hold_days: item.share_class === 'A' ? 30 : item.default_hold_days || 7,
+    min_hold_days: defaultHold,
     note: '',
     update_value: true,
   })
@@ -520,12 +613,19 @@ async function saveSync() {
   }
 }
 
-// Item modal
+// Item modal & instant multi-asset lookup
 function openItemModal(poolId: number, item: FundItemView | null) {
   itemEditing.value = item
+  lookupQuery.value = ''
+  lookupHits.value = []
+  lookupMsg.value = ''
   Object.assign(itemForm, {
     pool_id: item?.pool_id ?? poolId,
     name: item?.name ?? '',
+    asset_type: (item?.asset_type ?? 'OFF_FUND') as AssetType,
+    market: (item?.market ?? 'CN') as MarketSession,
+    confirm_days: item?.confirm_days ?? 1,
+    position_ratio: item?.position_ratio ?? null,
     fund_code: item?.fund_code ?? '',
     share_class: item?.share_class ?? 'C',
     proxy_etf_code: item?.proxy_etf_code ?? '',
@@ -539,18 +639,96 @@ function openItemModal(poolId: number, item: FundItemView | null) {
   itemOpen.value = true
 }
 
+function selectAssetType(atype: AssetType) {
+  itemForm.asset_type = atype
+  if (atype === 'OFF_FUND') {
+    itemForm.confirm_days = itemForm.market === 'HK' ? 2 : 1
+    itemForm.share_class = itemForm.share_class === 'A' ? 'A' : 'C'
+    itemForm.default_hold_days = itemForm.share_class === 'A' ? 30 : 7
+  } else if (atype === 'ETF') {
+    itemForm.market = 'CN'
+    itemForm.confirm_days = 0
+    itemForm.share_class = 'ETF'
+    itemForm.default_hold_days = 0
+    itemForm.fund_code = ''
+  } else if (atype === 'A_STOCK') {
+    itemForm.market = 'CN'
+    itemForm.confirm_days = 0
+    itemForm.share_class = 'OTHER'
+    itemForm.default_hold_days = 0
+    itemForm.fund_code = ''
+  } else if (atype === 'HK_STOCK') {
+    itemForm.market = 'HK'
+    itemForm.confirm_days = 0
+    itemForm.share_class = 'OTHER'
+    itemForm.default_hold_days = 0
+    itemForm.fund_code = ''
+  }
+}
+
+async function runAssetLookup() {
+  const q = lookupQuery.value.trim()
+  if (!q || lookupBusy.value) return
+  lookupBusy.value = true
+  lookupMsg.value = ''
+  try {
+    const hits = await fundApi.lookup(q)
+    lookupHits.value = hits
+    if (!hits.length) lookupMsg.value = '未找到匹配标的，可直接手动填写代码'
+  } catch (e) {
+    lookupMsg.value = (e as Error).message
+  } finally {
+    lookupBusy.value = false
+  }
+}
+
+function applyLookupHit(hit: LookupAssetItem) {
+  itemForm.asset_type = hit.asset_type
+  itemForm.name = hit.name
+  itemForm.fund_code = hit.fund_code
+  itemForm.proxy_etf_code = hit.proxy_etf_code
+  itemForm.proxy_etf_name = hit.proxy_etf_name
+  itemForm.share_class = hit.share_class
+  itemForm.market = hit.market
+  itemForm.confirm_days = hit.confirm_days
+  itemForm.default_hold_days = hit.default_hold_days
+  itemForm.position_ratio = hit.position_ratio
+  lookupHits.value = []
+  lookupMsg.value = hit.position_ratio
+    ? `已识别：${hit.badge}（穿透仓位 ${Math.round(hit.position_ratio * 100)}%）`
+    : `已识别：${hit.badge}`
+}
+
 async function saveItem() {
   if (busy.value) return
   busy.value = true
   error.value = ''
   try {
-    const payload = { ...itemForm }
+    const payload: Record<string, unknown> = {
+      pool_id: itemForm.pool_id,
+      name: itemForm.name,
+      asset_type: itemForm.asset_type,
+      market: itemForm.market,
+      confirm_days: itemForm.confirm_days,
+      fund_code: itemForm.fund_code,
+      share_class: itemForm.share_class,
+      proxy_etf_code: itemForm.proxy_etf_code,
+      proxy_etf_name: itemForm.proxy_etf_name,
+      default_hold_days: itemForm.default_hold_days,
+      current_value: itemForm.current_value,
+      cumulative_profit: itemForm.cumulative_profit,
+      notes: itemForm.notes,
+      enabled: itemForm.enabled,
+    }
+    if (itemForm.position_ratio != null && itemForm.position_ratio > 0.05) {
+      payload.position_ratio = itemForm.position_ratio
+    }
     if (itemEditing.value) {
       await fundApi.patchItem(itemEditing.value.id, payload)
-      note.value = '映射已更新'
+      note.value = '标的已更新'
     } else {
       await fundApi.createItem(payload)
-      note.value = '已添加基金'
+      note.value = '已添加标的'
     }
     itemOpen.value = false
     await load(true)
@@ -913,7 +1091,10 @@ onMounted(() => {
                   {{ entry.metrics.current_layers.toFixed(1) }}层 · {{ zoneMeta(entry).label }}
                 </span>
               </div>
-              <span class="fd-cardSub">1层 ¥{{ shortMoney(entry.pool.layer_amount) }} · 满仓 ¥{{ shortMoney(entry.pool.total_budget) }}</span>
+              <span class="fd-cardSub">
+                1层 ¥{{ shortMoney(entry.pool.layer_amount) }} · 满仓 ¥{{ shortMoney(entry.pool.total_budget) }}
+                <span v-if="entry.pool_market === 'HK'" class="fd-mktPill">港16:00收</span>
+              </span>
             </div>
             <div class="fd-cardPnl">
               <strong :class="pnlClass(entry.metrics.est_today_profit)">
@@ -989,15 +1170,14 @@ onMounted(() => {
               <button type="button" class="fd-etfRow" @click="toggleItem(item.id)">
                 <div class="fd-etfLeft">
                   <strong>{{ item.name }}</strong>
-                  <span>
-                    {{ item.proxy_etf_code.split('.')[0] }}
-                    <template v-if="item.fund_code">· {{ item.fund_code }}</template>
-                    · {{ item.share_class }}类
-                  </span>
+                  <div class="fd-etfSubRow">
+                    <span>{{ itemSubCode(item) }}</span>
+                    <span v-if="itemTag(item)" class="fd-kindTag" :class="itemTag(item)!.cls">{{ itemTag(item)!.text }}</span>
+                  </div>
                 </div>
                 <div class="fd-etfMid">
                   <template v-if="item.quote.ok">
-                    <b>{{ item.quote.price?.toFixed(3) }}</b>
+                    <b>{{ formatItemPrice(item) }}</b>
                     <em :class="pnlClass(item.quote.change_pct)">{{ signedPct(item.quote.change_pct) }}</em>
                   </template>
                   <em v-else class="flat">待刷新</em>
@@ -1046,8 +1226,8 @@ onMounted(() => {
           </div>
 
           <div class="fd-cardFoot">
-            <button class="fd-tinyBtn" @click="openItemModal(entry.pool.id, null)">+ 加基金</button>
-            <span class="fd-footHint">点基金行可记买卖 / 改日期</span>
+            <button class="fd-tinyBtn" @click="openItemModal(entry.pool.id, null)">+ 加标的</button>
+            <span class="fd-footHint">支持场外基金 / ETF / A股 / 港股</span>
           </div>
         </article>
       </div>
@@ -1232,8 +1412,8 @@ onMounted(() => {
             </select>
           </label>
         </div>
-        <div class="line">
-          <span>15:00 前下单（T+1确认）</span>
+        <div v-if="!txItem || txItem.confirm_days > 0" class="line">
+          <span>{{ txItem?.confirm_days === 2 ? '15:00 前下单（QDII T+2确认）' : '15:00 前下单（T+1确认）' }}</span>
           <van-switch v-model="txForm.before_cutoff" size="22px" />
         </div>
         <label>确认日 <small>留空自动算</small><input v-model="txForm.confirm_date" type="date" /></label>
@@ -1280,37 +1460,104 @@ onMounted(() => {
     >
       <form class="sheet" @submit.prevent="saveItem">
         <div class="sectionTitle">
-          <h2>{{ itemEditing ? '改基金映射' : '添加基金' }}</h2>
+          <h2>{{ itemEditing ? '改标的映射' : '添加标的' }}</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="itemOpen = false">
             <van-icon aria-hidden="true" name="cross" />
           </button>
         </div>
-        <label>基金名称<input v-model="itemForm.name" required maxlength="100" /></label>
-        <div class="formRow">
-          <label>场外代码 <small>选填</small><input v-model.trim="itemForm.fund_code" maxlength="20" placeholder="018344" /></label>
-          <label>类别
-            <select v-model="itemForm.share_class">
-              <option value="C">C类</option>
-              <option value="A">A类</option>
-              <option value="ETF">ETF</option>
-              <option value="OTHER">其他</option>
-            </select>
-          </label>
+
+        <div class="fd-lookupBox">
+          <input
+            v-model.trim="lookupQuery"
+            placeholder="输代码或名称自动识别（018344 / 013403 / 600519 / 00700）"
+            @keydown.enter.prevent="runAssetLookup"
+          />
+          <button type="button" class="secondary compactBtn" :disabled="lookupBusy || !lookupQuery" @click="runAssetLookup">
+            {{ lookupBusy ? '查中…' : '搜代码' }}
+          </button>
         </div>
-        <div class="formRow">
-          <label>盯盘 ETF 代码<input v-model.trim="itemForm.proxy_etf_code" required placeholder="562500.SH" /></label>
-          <label>ETF 简称 <small>选填</small><input v-model="itemForm.proxy_etf_name" maxlength="80" /></label>
+        <p v-if="lookupMsg" class="fd-lookupMsg">{{ lookupMsg }}</p>
+        <div v-if="lookupHits.length" class="fd-lookupList">
+          <button
+            v-for="hit in lookupHits"
+            :key="hit.asset_type + (hit.fund_code || hit.proxy_etf_code)"
+            type="button"
+            class="fd-lookupHit"
+            @click="applyLookupHit(hit)"
+          >
+            <div>
+              <strong>{{ hit.name }}</strong>
+              <span>{{ hit.fund_code || hit.proxy_etf_code }}<template v-if="hit.fund_code && hit.proxy_etf_code"> · 穿透 {{ hit.proxy_etf_code }}</template></span>
+            </div>
+            <em>{{ hit.badge }}</em>
+          </button>
         </div>
-        <div class="formRow">
-          <label>默认满期天数<input v-model.number="itemForm.default_hold_days" type="number" min="0" max="365" required /></label>
-          <label>所属方向
-            <select v-model.number="itemForm.pool_id" required>
-              <option v-for="p in data?.pools || []" :key="p.pool.id" :value="p.pool.id">{{ p.pool.name }}</option>
-            </select>
-          </label>
+
+        <div class="fd-typeSeg" role="radiogroup" aria-label="标的类型">
+          <button type="button" :class="{ active: itemForm.asset_type === 'OFF_FUND' }" @click="selectAssetType('OFF_FUND')">场外基金</button>
+          <button type="button" :class="{ active: itemForm.asset_type === 'ETF' }" @click="selectAssetType('ETF')">场内ETF</button>
+          <button type="button" :class="{ active: itemForm.asset_type === 'A_STOCK' }" @click="selectAssetType('A_STOCK')">A股</button>
+          <button type="button" :class="{ active: itemForm.asset_type === 'HK_STOCK' }" @click="selectAssetType('HK_STOCK')">港股</button>
         </div>
+
+        <label>标的名称<input v-model="itemForm.name" required maxlength="100" placeholder="如 华夏中证机器人联接 / 腾讯控股" /></label>
+
+        <template v-if="itemForm.asset_type === 'OFF_FUND'">
+          <div class="formRow">
+            <label>6位基金代码<input v-model.trim="itemForm.fund_code" maxlength="16" placeholder="如 018344" /></label>
+            <label>份额类别
+              <select v-model="itemForm.share_class">
+                <option value="C">C类（7天）</option>
+                <option value="A">A类（30天）</option>
+                <option value="OTHER">其他</option>
+              </select>
+            </label>
+          </div>
+          <div class="formRow">
+            <label>市场时段
+              <select v-model="itemForm.market" @change="itemForm.confirm_days = itemForm.market === 'HK' ? 2 : 1">
+                <option value="CN">A股（15:00收）</option>
+                <option value="HK">港股/QDII（16:00收）</option>
+              </select>
+            </label>
+            <label>确认规则
+              <select v-model.number="itemForm.confirm_days">
+                <option :value="1">T+1 确认（国内）</option>
+                <option :value="2">T+2 确认（QDII跨境）</option>
+              </select>
+            </label>
+          </div>
+          <div class="formRow">
+            <label>兜底 ETF/港指 <small>选填</small><input v-model.trim="itemForm.proxy_etf_code" placeholder="选填 562500.SH" /></label>
+            <label>默认满期天数<input v-model.number="itemForm.default_hold_days" type="number" min="0" max="365" required /></label>
+          </div>
+        </template>
+
+        <template v-else>
+          <div class="formRow">
+            <label>{{ itemForm.asset_type === 'HK_STOCK' ? '港股/指数代码' : itemForm.asset_type === 'A_STOCK' ? 'A股代码' : '场内 ETF 代码' }}
+              <input
+                v-model.trim="itemForm.proxy_etf_code"
+                required
+                :placeholder="itemForm.asset_type === 'HK_STOCK' ? '00700 或 HSTECH' : itemForm.asset_type === 'A_STOCK' ? '600519 或 300750' : '562500.SH'"
+              />
+            </label>
+            <label>市场时段
+              <select v-model="itemForm.market">
+                <option value="CN">A股（15:00收）</option>
+                <option value="HK">港股（16:00收）</option>
+              </select>
+            </label>
+          </div>
+        </template>
+
+        <label>所属方向
+          <select v-model.number="itemForm.pool_id" required>
+            <option v-for="p in data?.pools || []" :key="p.pool.id" :value="p.pool.id">{{ p.pool.name }}</option>
+          </select>
+        </label>
         <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存' }}</button>
-        <button v-if="itemEditing" type="button" class="quietBtn wide" @click="removeItem(itemEditing)">删除基金</button>
+        <button v-if="itemEditing" type="button" class="quietBtn wide" @click="removeItem(itemEditing)">删除标的</button>
       </form>
     </van-popup>
 
