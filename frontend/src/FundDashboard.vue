@@ -17,6 +17,8 @@ import {
   type FundTx,
 } from './fundApi'
 
+defineProps<{ isolated?: boolean }>()
+
 const loading = ref(false)
 const refreshing = ref(false)
 const sending = ref(false)
@@ -470,7 +472,7 @@ onMounted(() => {
 
 <template>
   <section class="fundPage">
-    <div class="fundTopBar">
+    <div v-if="!isolated" class="fundTopBar">
       <a href="#/" class="back"><van-icon aria-hidden="true" name="arrow-left" />返回股票雷达</a>
       <span class="meta">独立页面 · 建议手机收藏 #/fund 直达</span>
     </div>

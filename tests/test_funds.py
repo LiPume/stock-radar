@@ -481,6 +481,42 @@ class FundApiIsolationTest(unittest.TestCase):
         # Confirm Dad's holdings table is completely untouched
         self.assertEqual(self.client.get("/api/v1/holdings").json()["data"], [])
 
+    def test_dual_password_role_routing_and_strict_isolation(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        hasher = PasswordHasher(time_cost=1, memory_cost=8192)
+        stock_hash = hasher.hash("dad-pass")
+        fund_hash = hasher.hash("fund-pass")
+        dual_app = create_app(
+            f"sqlite:///{Path(folder.name) / 'stock.db'}",
+            stock_hash,
+            IdleScanner,
+            fund_password_hash=fund_hash,
+        )
+        with TestClient(dual_app) as client:
+            # Wrong password -> 401
+            self.assertEqual(client.post("/api/v1/auth/login", json={"password": "wrong"}).status_code, 401)
+
+            # Dad logs in -> role="stock", can access holdings, blocked (403) from funds
+            dad_login = client.post("/api/v1/auth/login", json={"password": "dad-pass"})
+            self.assertEqual(dad_login.status_code, 200)
+            self.assertEqual(dad_login.json()["data"]["role"], "stock")
+            dad_headers = {"Authorization": "Bearer " + dad_login.json()["data"]["access_token"]}
+            self.assertEqual(client.get("/api/v1/holdings", headers=dad_headers).status_code, 200)
+            self.assertEqual(client.get("/api/v1/funds/dashboard", headers=dad_headers).status_code, 403)
+            self.assertEqual(client.post("/api/v1/auth/logout", headers=dad_headers).status_code, 200)
+
+            # Fund user logs in -> role="fund", can access funds, blocked (403) from Dad's stocks
+            me_login = client.post("/api/v1/auth/login", json={"password": "fund-pass"})
+            self.assertEqual(me_login.status_code, 200)
+            self.assertEqual(me_login.json()["data"]["role"], "fund")
+            me_headers = {"Authorization": "Bearer " + me_login.json()["data"]["access_token"]}
+            self.assertEqual(client.get("/api/v1/funds/dashboard", headers=me_headers).status_code, 200)
+            self.assertEqual(client.get("/api/v1/holdings", headers=me_headers).status_code, 403)
+            self.assertEqual(client.get("/api/v1/settings", headers=me_headers).status_code, 403)
+            self.assertEqual(client.post("/api/v1/auth/logout", headers=me_headers).status_code, 200)
+            self.assertEqual(client.get("/api/v1/funds/dashboard", headers=me_headers).status_code, 401)
+
 
 if __name__ == "__main__":
     unittest.main()

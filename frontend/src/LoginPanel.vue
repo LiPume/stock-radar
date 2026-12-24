@@ -2,7 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { Icon as VanIcon } from 'vant'
 import { api, apiRoot, setToken } from './api'
-const emit = defineEmits<{ loggedIn: [] }>()
+const emit = defineEmits<{ loggedIn: [role: 'stock' | 'fund'] }>()
 defineProps<{ message: string }>()
 const password = ref(''),
   reveal = ref(false),
@@ -23,11 +23,13 @@ async function login() {
   busy.value = true
   error.value = ''
   try {
-    const data = await api<{ access_token: string }>('/auth/login', 'POST', { password: password.value })
+    const data = await api<{ access_token: string; role?: 'stock' | 'fund' }>('/auth/login', 'POST', {
+      password: password.value,
+    })
     if (!data.access_token) throw Error('登录响应异常，请检查服务配置')
     setToken(data.access_token)
     password.value = ''
-    emit('loggedIn')
+    emit('loggedIn', data.role === 'fund' ? 'fund' : 'stock')
   } catch (e) {
     error.value = (e as Error).message
   } finally {

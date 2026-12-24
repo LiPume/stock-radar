@@ -38,6 +38,7 @@ const transitionLabels: Record<DetailTransition['stage'], string> = {
 const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
 const FundDashboard = defineAsyncComponent(() => import('./FundDashboard.vue'))
 const signed = ref(false),
+  role = ref<'stock' | 'fund'>('stock'),
   stockSynced = ref(false),
   sessionMessage = ref(''),
   error = ref(''),
@@ -116,6 +117,7 @@ function routeChange() {
 }
 function logout(message = '') {
   signed.value = false
+  role.value = 'stock'
   stockSynced.value = false
   epoch++
   syncVersion++
@@ -174,10 +176,16 @@ async function sync() {
     if (version === syncVersion) loading.value = false
   }
 }
-async function enter() {
+async function enter(nextRole: 'stock' | 'fund' = 'stock') {
   signed.value = true
+  role.value = nextRole
   sessionMessage.value = ''
-  if (route.value !== '/fund') await sync()
+  if (nextRole === 'fund') {
+    go('/fund')
+    return
+  }
+  if (route.value === '/fund') go('/')
+  await sync()
 }
 function edit(h: Holding | null) {
   editing.value = h
@@ -236,7 +244,7 @@ async function loadDetail() {
 }
 watch(detail, loadDetail)
 watch(route, (path) => {
-  if (signed.value && path !== '/fund' && !stockSynced.value) void sync()
+  if (signed.value && role.value === 'stock' && path !== '/fund' && !stockSynced.value) void sync()
   if (path === '/settings' && settings.value) settingsDraft.value = { ...settings.value }
 })
 async function monitor(id: number) {
@@ -338,10 +346,13 @@ onBeforeUnmount(() => {
 <template>
   <header class="mast">
     <div class="wrap mastInner">
-      <a class="brand" href="#/" aria-label="持仓雷达首页"
-        ><img :src="'/stock-radar/icon-192.png'" alt="" />持仓雷达</a
+      <a
+        class="brand"
+        :href="signed && role === 'fund' ? '#/fund' : '#/'"
+        :aria-label="signed && role === 'fund' ? '77基金雷达' : '持仓雷达首页'"
+        ><img :src="'/stock-radar/icon-192.png'" alt="" />{{ signed && role === 'fund' ? '77 基金雷达' : '持仓雷达' }}</a
       >
-      <nav v-if="signed" class="deskNav">
+      <nav v-if="signed && role === 'stock'" class="deskNav">
         <a
           v-for="n in navItems"
           :key="n.path"
@@ -366,6 +377,7 @@ onBeforeUnmount(() => {
       <button class="linkBtn" :disabled="applyingUpdate" @click="dismissUpdate">稍后</button>
     </section>
     <login-panel v-if="!signed" :message="sessionMessage" @logged-in="enter" />
+    <fund-dashboard v-else-if="role === 'fund'" :isolated="true" />
     <template v-else>
       <div v-if="error" class="error strip" role="alert">
         {{ error }} <button class="linkBtn" @click="sync">刷新页面数据</button>
@@ -622,10 +634,6 @@ onBeforeUnmount(() => {
             <p v-if="health.latest_delivery" class="meta">
               {{ timeText(health.latest_delivery.created_at) }} {{ reasonText(health.latest_delivery.reason) }}
             </p>
-            <div class="line">
-              <span>个人基金（77 纪律）</span>
-              <a class="linkBtn" href="#/fund">进入基金页 <van-icon aria-hidden="true" name="arrow" /></a>
-            </div>
           </aside>
         </div>
         <VersionStatus :backend="health?.version" />
@@ -639,7 +647,7 @@ onBeforeUnmount(() => {
       <holding-form :show="formOpen" :holding="editing" @close="formOpen = false" @saved="saved" />
     </template>
   </main>
-  <nav v-if="signed" class="mobileNav">
+  <nav v-if="signed && role === 'stock'" class="mobileNav">
     <a
       v-for="n in navItems"
       :key="n.path"

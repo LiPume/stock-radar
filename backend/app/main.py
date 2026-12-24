@@ -93,11 +93,46 @@ def holding_record(row: Holding) -> dict:
     return data
 
 
-def require_token(request: Request) -> str:
+def _extract_bearer(request: Request) -> tuple[str, str]:
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    if scheme.lower() != "bearer" or not token or not request.app.state.auth.valid(token):
+    role = request.app.state.auth.role_of(token) if scheme.lower() == "bearer" and token else None
+    if role is None:
         raise HTTPException(401, "请重新登录", headers={"WWW-Authenticate": "Bearer"})
+    return token, role
+
+
+def require_token(request: Request) -> str:
+    token, _role = _extract_bearer(request)
     return token
+
+
+def require_stock_token(request: Request) -> str:
+    token, role = _extract_bearer(request)
+    if role != "stock":
+        raise HTTPException(403, "当前登录密码仅用于个人基金页面")
+    return token
+
+
+def require_fund_token(request: Request) -> str:
+    token, role = _extract_bearer(request)
+    if role != "fund" and request.app.state.auth.has_separate_fund_password():
+        raise HTTPException(403, "请使用个人基金密码登录")
+    return token
+
+
+def _read_hash_file(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def _default_fund_hash_path() -> Path:
+    explicit = os.getenv("FUND_PASSWORD_HASH_FILE", "").strip()
+    if explicit:
+        return Path(explicit)
+    admin_path = Path(os.getenv("ADMIN_PASSWORD_HASH_FILE", "data/admin.hash"))
+    return admin_path.parent / "fund.hash"
 
 
 def envelope(request: Request, data=None, error=None) -> dict:
@@ -106,7 +141,7 @@ def envelope(request: Request, data=None, error=None) -> dict:
 
 def create_app(database_url: str | None = None, password_hash: str | None = None,
                scanner_factory=None, *, fund_database_url: str | None = None,
-               fund_service_factory=None) -> FastAPI:
+               fund_service_factory=None, fund_password_hash: str | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         db = DB(database_url or os.getenv("DATABASE_URL", "sqlite:///./data/stock_radar.db"))
@@ -126,7 +161,13 @@ def create_app(database_url: str | None = None, password_hash: str | None = None
         app.state.db = db
         app.state.scanner = scanner
         app.state.fund_service = fund_service
-        app.state.auth = Auth(password_hash if password_hash is not None else os.getenv("ADMIN_PASSWORD_HASH", ""))
+        initial_stock_hash = password_hash if password_hash is not None else os.getenv("ADMIN_PASSWORD_HASH", "")
+        initial_fund_hash = (
+            fund_password_hash
+            if fund_password_hash is not None
+            else ("" if password_hash is not None else os.getenv("FUND_PASSWORD_HASH", ""))
+        )
+        app.state.auth = Auth(initial_stock_hash, initial_fund_hash)
         try:
             scanner.start()
             fund_service.start()
@@ -173,23 +214,21 @@ def create_app(database_url: str | None = None, password_hash: str | None = None
     def login(request: Request, payload: Login):
         auth = request.app.state.auth
         if password_hash is None and not os.getenv("ADMIN_PASSWORD_HASH"):
-            path = Path(os.getenv("ADMIN_PASSWORD_HASH_FILE", "data/admin.hash"))
-            try:
-                auth.password_hash = path.read_text(encoding="utf-8").strip()
-            except (OSError, UnicodeError):
-                auth.password_hash = ""
+            auth.password_hash = _read_hash_file(Path(os.getenv("ADMIN_PASSWORD_HASH_FILE", "data/admin.hash")))
+        if fund_password_hash is None and password_hash is None and not os.getenv("FUND_PASSWORD_HASH"):
+            auth.fund_password_hash = _read_hash_file(_default_fund_hash_path())
         try:
-            token = auth.login(payload.password, request.client.host if request.client else "local")
+            token, role = auth.login_with_role(payload.password, request.client.host if request.client else "local")
         except LoginDenied as ex:
             raise HTTPException(ex.status, str(ex)) from None
-        return envelope(request, {"access_token": token, "token_type": "bearer", "expires_in": auth.ttl})
+        return envelope(request, {"access_token": token, "token_type": "bearer", "expires_in": auth.ttl, "role": role})
 
-    api = APIRouter(prefix="/api/v1", dependencies=[Depends(require_token)])
-
-    @api.post("/auth/logout")
+    @app.post("/api/v1/auth/logout")
     def logout(request: Request, token: str = Depends(require_token)):
         request.app.state.auth.revoke(token)
         return envelope(request, {"logged_out": True})
+
+    api = APIRouter(prefix="/api/v1", dependencies=[Depends(require_stock_token)])
 
     @api.get("/holdings")
     def holdings(request: Request):
@@ -360,7 +399,7 @@ def create_app(database_url: str | None = None, password_hash: str | None = None
 
     from .funds.router import create_fund_router
     app.include_router(api)
-    app.include_router(create_fund_router(require_token, envelope))
+    app.include_router(create_fund_router(require_fund_token, envelope))
     dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
     if dist.is_dir():
         app.mount("/stock-radar", StaticFiles(directory=dist, html=True), name="pwa")
