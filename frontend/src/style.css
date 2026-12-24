@@ -1811,3 +1811,144 @@ label small {
 .chipBtn:hover {
   background: #e2e8f0;
 }
+
+/* Login mode switch & custom rule editor / WeChat guide */
+.loginModeSeg {
+  margin: 14px 0 6px;
+}
+.loginField {
+  margin: 6px 0 14px;
+}
+.loginSwitchRow {
+  margin-top: 12px;
+  text-align: center;
+}
+.quietRegisterLink {
+  font-size: 13px;
+  color: var(--muted);
+  padding: 6px 8px;
+}
+.quietRegisterLink:hover {
+  color: var(--blue);
+  text-decoration: underline;
+}
+.fd-footActGroup {
+  display: inline-flex;
+  gap: 8px;
+}
+.fd-toggleEditor {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px dashed #94a3b8;
+  background: #f8fafc;
+  color: #1e3a8a;
+  font-size: 13px;
+  font-weight: 650;
+  margin: 4px 0 12px;
+}
+.fd-ruleEditor {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.fd-tierHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 10px 0 6px;
+  font-size: 13px;
+  color: #0f172a;
+}
+.fd-tierRow {
+  display: grid;
+  grid-template-columns: auto 60px auto 56px auto 56px auto 26px;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+.fd-tierRow.sell {
+  grid-template-columns: auto 60px auto 76px 1fr 26px;
+}
+.fd-tierRow input,
+.fd-tierRow select {
+  min-height: 34px;
+  padding: 4px 6px;
+  font-size: 13px;
+}
+.fd-tierDel {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: #fee2e2;
+  color: #dc2626;
+  font-weight: 700;
+}
+.fd-setCard {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 11px 12px;
+  margin-bottom: 12px;
+}
+.fd-setRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+.fd-setRow span {
+  color: #64748b;
+}
+.fd-sendkeyRow {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 6px;
+  margin: 6px 0;
+}
+.fd-sendkeyRow input {
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 13px;
+}
+.fd-wxGuide {
+  margin: 8px 0 2px;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.65;
+  color: #334155;
+}
+.fd-wxGuide a {
+  color: #1d4ed8;
+  font-weight: 650;
+  text-decoration: underline;
+}
+.fd-subForm {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+.fd-subForm input {
+  min-height: 38px;
+  padding: 6px 10px;
+  font-size: 14px;
+}
+.fd-privacyBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #e2e8f0;
+}
+.dangerLink {
+  color: #dc2626;
+}

@@ -1,5 +1,47 @@
 import { api } from './api'
 
+export interface FundUserProfile {
+  id: number
+  phone: string
+  masked_phone: string
+  nickname: string
+  is_owner: boolean
+  sendkey_configured: boolean
+  sendkey_masked: string
+}
+
+export interface FundSessionResponse {
+  access_token: string
+  token_type: string
+  expires_in: number
+  expires_at?: string
+  role: 'fund'
+  user: FundUserProfile
+}
+
+export interface BuyTier {
+  drop_gte: number
+  add_min: number
+  add_max: number
+}
+
+export interface SellTier {
+  rise_gte: number
+  mode: 'LAYER' | 'FRACTION'
+  value: number
+  label: string
+}
+
+export interface PoolRules {
+  preset: string
+  only_sell_eligible: boolean
+  safe_guard_enabled: boolean
+  profit_take_enabled: boolean
+  mild_dip_layers: number
+  buy_tiers: BuyTier[]
+  sell_tiers: SellTier[]
+}
+
 export interface LotEligibility {
   eligible: boolean
   held_days: number
@@ -84,6 +126,7 @@ export interface FundPoolView {
     profit_take_ratio: number
     profit_warn_ratio: number
     base_layers: number
+    rules: PoolRules
     notes: string
     enabled: boolean
   }
@@ -129,6 +172,7 @@ export interface FundSettings {
   report_time: string
   daily_limit: number
   discipline_notice: string
+  nickname?: string
   updated_at?: string
 }
 
@@ -162,6 +206,7 @@ export interface FundDashboardData {
   is_trading_day: boolean
   market_phase?: 'PRE_OPEN' | 'TRADING' | 'CLOSED' | 'HOLIDAY'
   calendar_covered: boolean
+  user?: FundUserProfile
   summary: {
     total_budget: number
     total_value: number
@@ -177,6 +222,7 @@ export interface FundDashboardData {
   settings: FundSettings
   status: {
     sendkey_configured: boolean
+    sendkey_masked?: string
     hithink_configured: boolean
     scheduler_enabled: boolean
     next_report_at: string | null
@@ -191,7 +237,57 @@ export interface FundHistoryData {
   deliveries: FundDeliveryRecord[]
 }
 
+const SESSION_KEY = 'stock_radar_fund_session_v1'
+
+export interface StoredFundSession {
+  token: string
+  user?: FundUserProfile
+  savedAt: string
+}
+
+export function saveFundSession(token: string, user?: FundUserProfile): void {
+  try {
+    const payload: StoredFundSession = { token, user, savedAt: new Date().toISOString() }
+    window.localStorage.setItem(SESSION_KEY, JSON.stringify(payload))
+  } catch {
+    // Ignore storage quota/private-mode restrictions
+  }
+}
+
+export function loadFundSession(): StoredFundSession | null {
+  try {
+    const raw = window.localStorage.getItem(SESSION_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as StoredFundSession
+    if (parsed && typeof parsed.token === 'string' && parsed.token.length >= 16) {
+      return parsed
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+export function clearFundSession(): void {
+  try {
+    window.localStorage.removeItem(SESSION_KEY)
+  } catch {
+    // Ignore
+  }
+}
+
 export const fundApi = {
+  register: (body: { phone: string; password: string; nickname?: string; template?: '77' | 'grid' | 'conservative' | 'blank' }) =>
+    api<FundSessionResponse>('/funds/auth/register', 'POST', body),
+  login: (body: { phone: string; password: string }) => api<FundSessionResponse>('/funds/auth/login', 'POST', body),
+  me: () => api<{ role: 'fund'; user: FundUserProfile }>('/funds/auth/me'),
+  logout: () => api<{ logged_out: boolean }>('/funds/auth/logout', 'POST'),
+  changePassword: (body: { old_password: string; new_password: string }) =>
+    api('/funds/auth/change-password', 'POST', body),
+  updateSendkey: (sendkey: string) => api<FundUserProfile>('/funds/sendkey', 'PUT', { sendkey }),
+  presets: () => api<Record<string, PoolRules>>('/funds/presets'),
+  exportData: () => api<Record<string, unknown>>('/funds/account/export'),
+  deleteAccount: (password: string) => api('/funds/account/delete', 'POST', { password }),
   dashboard: () => api<FundDashboardData>('/funds/dashboard'),
   refresh: () => api<FundDashboardData>('/funds/refresh', 'POST'),
   sendReport: () => api<{ report: FundReportRecord; delivery: FundDeliveryRecord | null }>('/funds/report/send', 'POST'),
@@ -225,11 +321,4 @@ export function signedMoney(v: number | null | undefined): string {
 export function signedPct(v: number | null | undefined): string {
   if (v == null || !Number.isFinite(v)) return '—'
   return (v >= 0 ? '+' : '') + v.toFixed(2) + '%'
-}
-
-export function providerLabel(provider: string | null | undefined): string {
-  if (provider === 'hithink-fund') return '同花顺基金快照'
-  if (provider === 'tencent-etf') return '腾讯 ETF 快照'
-  if (provider === 'sina-etf') return '新浪 ETF 快照'
-  return provider || '未拉取'
 }

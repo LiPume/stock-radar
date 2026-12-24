@@ -95,10 +95,14 @@ def holding_record(row: Holding) -> dict:
 
 def _extract_bearer(request: Request) -> tuple[str, str]:
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    role = request.app.state.auth.role_of(token) if scheme.lower() == "bearer" and token else None
-    if role is None:
+    if scheme.lower() != "bearer" or not token:
         raise HTTPException(401, "请重新登录", headers={"WWW-Authenticate": "Bearer"})
-    return token, role
+    role = request.app.state.auth.role_of(token)
+    if role is not None:
+        return token, role
+    if request.app.state.fund_service.resolve_session_user(token) is not None:
+        return token, "fund"
+    raise HTTPException(401, "请重新登录", headers={"WWW-Authenticate": "Bearer"})
 
 
 def require_token(request: Request) -> str:
@@ -113,11 +117,21 @@ def require_stock_token(request: Request) -> str:
     return token
 
 
-def require_fund_token(request: Request) -> str:
-    token, role = _extract_bearer(request)
-    if role != "fund" and request.app.state.auth.has_separate_fund_password():
-        raise HTTPException(403, "请使用个人基金密码登录")
-    return token
+def require_fund_user(request: Request) -> int:
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(401, "请重新登录", headers={"WWW-Authenticate": "Bearer"})
+    user_id = request.app.state.fund_service.resolve_session_user(token)
+    if user_id is not None:
+        return user_id
+    role = request.app.state.auth.role_of(token)
+    if role is None:
+        raise HTTPException(401, "请重新登录", headers={"WWW-Authenticate": "Bearer"})
+    if role == "fund":
+        return request.app.state.fund_service.get_owner_id()
+    if request.app.state.auth.has_separate_fund_password():
+        raise HTTPException(403, "请使用个人基金账号或基金密码登录")
+    return request.app.state.fund_service.get_owner_id()
 
 
 def _read_hash_file(path: Path) -> str:
@@ -220,12 +234,22 @@ def create_app(database_url: str | None = None, password_hash: str | None = None
         try:
             token, role = auth.login_with_role(payload.password, request.client.host if request.client else "local")
         except LoginDenied as ex:
+            # Also allow owner account password stored in fund_users to quick-login here
+            if ex.status == 401:
+                owner_id = request.app.state.fund_service.verify_owner_password(payload.password)
+                if owner_id is not None:
+                    return envelope(request, request.app.state.fund_service.create_session(owner_id))
             raise HTTPException(ex.status, str(ex)) from None
+        if role == "fund":
+            auth.revoke(token)
+            owner_id = request.app.state.fund_service.get_owner_id()
+            return envelope(request, request.app.state.fund_service.create_session(owner_id))
         return envelope(request, {"access_token": token, "token_type": "bearer", "expires_in": auth.ttl, "role": role})
 
     @app.post("/api/v1/auth/logout")
     def logout(request: Request, token: str = Depends(require_token)):
         request.app.state.auth.revoke(token)
+        request.app.state.fund_service.revoke_session(token)
         return envelope(request, {"logged_out": True})
 
     api = APIRouter(prefix="/api/v1", dependencies=[Depends(require_stock_token)])
@@ -399,7 +423,7 @@ def create_app(database_url: str | None = None, password_hash: str | None = None
 
     from .funds.router import create_fund_router
     app.include_router(api)
-    app.include_router(create_fund_router(require_fund_token, envelope))
+    app.include_router(create_fund_router(require_fund_user, envelope))
     dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
     if dist.is_dir():
         app.mount("/stock-radar", StaticFiles(directory=dist, html=True), name="pwa")

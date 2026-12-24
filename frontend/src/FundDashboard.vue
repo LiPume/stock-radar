@@ -8,15 +8,19 @@ import {
   money,
   signedMoney,
   signedPct,
+  type BuyTier,
   type FundDashboardData,
   type FundHistoryData,
   type FundItemView,
   type FundPoolView,
   type FundSettings,
   type FundTx,
+  type PoolRules,
+  type SellTier,
 } from './fundApi'
 
 defineProps<{ isolated?: boolean }>()
+const emit = defineEmits<{ accountDeleted: [] }>()
 
 const loading = ref(false)
 const refreshing = ref(false)
@@ -26,6 +30,7 @@ const error = ref('')
 const note = ref('')
 const data = ref<FundDashboardData | null>(null)
 const history = ref<FundHistoryData | null>(null)
+const presets = ref<Record<string, PoolRules>>({})
 
 const activeIndex = ref(0)
 const deckRef = ref<HTMLElement | null>(null)
@@ -73,6 +78,7 @@ const itemForm = reactive({
 
 const poolOpen = ref(false)
 const poolEditing = ref<FundPoolView | null>(null)
+const showRuleEditor = ref(false)
 const poolForm = reactive({
   name: '',
   total_budget: 2000,
@@ -87,18 +93,33 @@ const poolForm = reactive({
   notes: '',
   enabled: true,
 })
+const ruleDraft = reactive<PoolRules>({
+  preset: '77',
+  only_sell_eligible: true,
+  safe_guard_enabled: true,
+  profit_take_enabled: true,
+  mild_dip_layers: 0.25,
+  buy_tiers: [],
+  sell_tiers: [],
+})
 
 const settingsOpen = ref(false)
+const showWechatGuide = ref(false)
+const showPwdChange = ref(false)
+const sendkeyInput = ref('')
+const pwdForm = reactive({ old_password: '', new_password: '' })
 const settingsForm = reactive<FundSettings>({
   notifications_enabled: true,
   report_time: '14:35',
   daily_limit: 5,
   discipline_notice: '',
+  nickname: '',
 })
 
 const todayDate = computed(() => data.value?.trade_date || new Date().toISOString().slice(0, 10))
 const phase = computed(() => data.value?.market_phase || (data.value?.is_trading_day ? 'TRADING' : 'HOLIDAY'))
 const isClosed = computed(() => phase.value === 'CLOSED' || phase.value === 'HOLIDAY')
+const activePool = computed(() => data.value?.pools[activeIndex.value] ?? data.value?.pools[0] ?? null)
 
 const phaseBadge = computed(() => {
   if (phase.value === 'TRADING') return { cls: 'live', text: `盘中 · ${data.value?.settings.report_time || '14:35'} 提醒` }
@@ -117,6 +138,39 @@ const latestQuoteTime = computed(() => {
   times.sort()
   return times.length ? times[times.length - 1] : null
 })
+
+function cloneRules(src?: PoolRules | null): PoolRules {
+  if (!src) {
+    return {
+      preset: '77',
+      only_sell_eligible: true,
+      safe_guard_enabled: true,
+      profit_take_enabled: true,
+      mild_dip_layers: 0.25,
+      buy_tiers: [
+        { drop_gte: 8, add_min: 2, add_max: 2 },
+        { drop_gte: 6, add_min: 1.5, add_max: 2 },
+        { drop_gte: 4, add_min: 1, add_max: 1 },
+        { drop_gte: 3, add_min: 0.5, add_max: 1 },
+      ],
+      sell_tiers: [
+        { rise_gte: 8, mode: 'FRACTION', value: 0.5, label: '减仓 1/2' },
+        { rise_gte: 5, mode: 'FRACTION', value: 0.3333, label: '减仓 1/3' },
+        { rise_gte: 4, mode: 'FRACTION', value: 0.25, label: '减仓 1/4' },
+        { rise_gte: 2, mode: 'LAYER', value: 1, label: '手动减仓 1 层' },
+      ],
+    }
+  }
+  return {
+    preset: src.preset,
+    only_sell_eligible: src.only_sell_eligible,
+    safe_guard_enabled: src.safe_guard_enabled,
+    profit_take_enabled: src.profit_take_enabled,
+    mild_dip_layers: src.mild_dip_layers,
+    buy_tiers: src.buy_tiers.map((t) => ({ ...t })),
+    sell_tiers: src.sell_tiers.map((t) => ({ ...t })),
+  }
+}
 
 function pnlClass(v: number | null | undefined) {
   if (v == null || Math.abs(v) < 0.005) return 'flat'
@@ -153,7 +207,7 @@ function compactAction(entry: FundPoolView): { cls: string; title: string; sub: 
   const dec = entry.decision
   const m = entry.metrics
   if (dec.action === 'DATA_UNAVAILABLE') {
-    return { cls: 'warn', title: '行情暂缺', sub: '点右上角刷新' }
+    return { cls: 'warn', title: entry.items.length ? '行情暂缺' : '尚未添加基金', sub: entry.items.length ? '点右上角刷新' : '点下方 + 加基金' }
   }
   if (isClosed.value) {
     const todayPnl = m.est_today_profit
@@ -165,16 +219,14 @@ function compactAction(entry: FundPoolView): { cls: string; title: string; sub: 
           : `今日亏 -¥${money(Math.abs(todayPnl))}`
     const refHint =
       dec.action === 'TAKE_PROFIT_25'
-        ? '已达25%线·明早留意清仓'
-        : dec.action === 'BUY_DIP'
+        ? '已达保收益线·明早留意'
+        : dec.action === 'BUY_DIP' || dec.action === 'SELL_RALLY'
           ? `收盘参照：${dec.suggested_layers_text}`
-          : dec.action === 'SELL_RALLY'
-            ? `收盘参照：${dec.suggested_layers_text}`
-            : '15:00 已截止下单'
+          : '15:00 已截止下单'
     return { cls: pnlClass(todayPnl), title: pnlText, sub: refHint }
   }
   if (dec.action === 'TAKE_PROFIT_25') {
-    return { cls: 'alert', title: `触及25% · 清到底仓 ¥${shortMoney(m.base_amount)}`, sub: `需卖 ¥${shortMoney(dec.suggested_max_amount)}` }
+    return { cls: 'alert', title: `触及保收益线 · 留底仓 ¥${shortMoney(m.base_amount)}`, sub: `需卖 ¥${shortMoney(dec.suggested_max_amount)}` }
   }
   if (dec.action === 'BUY_DIP') {
     const amt =
@@ -184,7 +236,7 @@ function compactAction(entry: FundPoolView): { cls: string; title: string; sub: 
     return { cls: 'buy', title: `${dec.suggested_layers_text} · ${amt}`, sub: '15:00 前补仓' }
   }
   if (dec.action === 'SELL_RALLY') {
-    return { cls: 'sell', title: `${dec.suggested_layers_text} · 约 ¥${shortMoney(dec.suggested_min_amount)}`, sub: '仅卖满7天' }
+    return { cls: 'sell', title: `${dec.suggested_layers_text} · 约 ¥${shortMoney(dec.suggested_min_amount)}`, sub: entry.pool.rules.only_sell_eligible ? '仅卖满7天' : '按规则减仓' }
   }
   if (dec.action === 'HOLD_SAFE') {
     return { cls: 'safe', title: `≤${entry.pool.safe_min_layers}层安全仓 · 不动`, sub: '大涨不卖底仓' }
@@ -196,13 +248,26 @@ function compactAction(entry: FundPoolView): { cls: string; title: string; sub: 
     return { cls: 'muted', title: '无满7天份额 · 睡觉', sub: '未满7天不做T' }
   }
   if (dec.action === 'WATCH_DIP') {
-    return { cls: 'muted', title: '小跌 · 睡觉或补0.25层', sub: `约 ¥${shortMoney(dec.suggested_max_amount)}` }
+    return {
+      cls: 'muted',
+      title: entry.pool.rules.mild_dip_layers > 0 ? `小跌 · 睡或补${entry.pool.rules.mild_dip_layers}层` : '小跌 · 观望睡觉',
+      sub: entry.pool.rules.mild_dip_layers > 0 ? `约 ¥${shortMoney(dec.suggested_max_amount)}` : '未达补仓线',
+    }
   }
-  return { cls: 'muted', title: '无信号 · 安心睡觉', sub: '< +2% 不操作' }
+  return { cls: 'muted', title: '无信号 · 安心睡觉', sub: '未达止盈线' }
 }
 
 function poolShortName(name: string): string {
   return name.replace(/方向$/, '')
+}
+
+function formatBuyTier(t: BuyTier): string {
+  return t.add_min === t.add_max ? `+${t.add_min}层` : `+${t.add_min}~${t.add_max}层`
+}
+
+function formatSellTier(t: SellTier): string {
+  if (t.label) return t.label
+  return t.mode === 'LAYER' ? `-${t.value}层` : `-${Math.round(t.value * 100)}%`
 }
 
 function selectCard(idx: number) {
@@ -243,7 +308,6 @@ function shouldAutoRefresh(d: FundDashboardData): boolean {
   if (allItems.some((i) => !i.quote.ok)) return true
   if (d.market_phase === 'TRADING') return true
   if (d.market_phase === 'CLOSED') {
-    // If latest fetched quote is before today's 15:00 close, auto-refresh once so closing prices show immediately!
     const cutoff = `${d.trade_date}T15:00:00`
     return allItems.some((i) => !i.quote.fetched_at || i.quote.fetched_at.slice(0, 19) < cutoff)
   }
@@ -291,7 +355,7 @@ async function sendNowReport() {
     const res = await fundApi.sendReport()
     await load(false)
     const st = res.delivery?.status
-    note.value = st === 'SENT' ? '日报已推到微信' : `微信：${deliveryText(st)}`
+    note.value = st === 'SENT' ? '日报已推到微信' : `微信：${res.delivery?.reason || deliveryText(st)}`
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -307,7 +371,7 @@ async function sendTestWechat() {
   try {
     const res = await fundApi.testNotification()
     await load(false)
-    note.value = res.status === 'SENT' ? '测试消息已发送' : `未送达：${res.reason || deliveryText(res.status)}`
+    note.value = res.status === 'SENT' ? '测试微信已送达' : `未送达：${res.reason || deliveryText(res.status)}`
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -489,7 +553,7 @@ async function saveItem() {
       note.value = '已添加基金'
     }
     itemOpen.value = false
-    await load(false)
+    await load(true)
   } catch (e) {
     error.value = (e as Error).message
   } finally {
@@ -518,9 +582,19 @@ async function removeItem(item: FundItemView) {
   }
 }
 
-// Pool modal
+// Pool & Custom Rules modal
+async function ensurePresets() {
+  if (Object.keys(presets.value).length) return
+  try {
+    presets.value = await fundApi.presets()
+  } catch {
+    // fallback built-in
+  }
+}
+
 function openPoolModal(p: FundPoolView | null) {
   poolEditing.value = p
+  showRuleEditor.value = false
   Object.assign(poolForm, {
     name: p?.pool.name ?? '',
     total_budget: p?.pool.total_budget ?? 2000,
@@ -535,7 +609,35 @@ function openPoolModal(p: FundPoolView | null) {
     notes: p?.pool.notes ?? '',
     enabled: p?.pool.enabled ?? true,
   })
+  Object.assign(ruleDraft, cloneRules(p?.pool.rules))
   poolOpen.value = true
+  void ensurePresets()
+}
+
+function applyRulePreset(key: string) {
+  const chosen = presets.value[key]
+  Object.assign(ruleDraft, cloneRules(chosen))
+  ruleDraft.preset = key
+}
+
+function addBuyTier() {
+  ruleDraft.buy_tiers.push({ drop_gte: 3, add_min: 1, add_max: 1 })
+  ruleDraft.preset = 'custom'
+}
+
+function removeBuyTier(idx: number) {
+  ruleDraft.buy_tiers.splice(idx, 1)
+  ruleDraft.preset = 'custom'
+}
+
+function addSellTier() {
+  ruleDraft.sell_tiers.push({ rise_gte: 3, mode: 'LAYER', value: 1, label: '' })
+  ruleDraft.preset = 'custom'
+}
+
+function removeSellTier(idx: number) {
+  ruleDraft.sell_tiers.splice(idx, 1)
+  ruleDraft.preset = 'custom'
 }
 
 async function savePool() {
@@ -543,11 +645,30 @@ async function savePool() {
   busy.value = true
   error.value = ''
   try {
+    const cleanRules: PoolRules = {
+      preset: ruleDraft.preset || 'custom',
+      only_sell_eligible: ruleDraft.only_sell_eligible,
+      safe_guard_enabled: ruleDraft.safe_guard_enabled,
+      profit_take_enabled: ruleDraft.profit_take_enabled,
+      mild_dip_layers: Number(ruleDraft.mild_dip_layers) || 0,
+      buy_tiers: ruleDraft.buy_tiers.map((t) => ({
+        drop_gte: Number(t.drop_gte),
+        add_min: Number(t.add_min),
+        add_max: Math.max(Number(t.add_min), Number(t.add_max)),
+      })),
+      sell_tiers: ruleDraft.sell_tiers.map((t) => ({
+        rise_gte: Number(t.rise_gte),
+        mode: t.mode,
+        value: Number(t.value),
+        label: t.label || '',
+      })),
+    }
+    const payload = { ...poolForm, rules: cleanRules }
     if (poolEditing.value) {
-      await fundApi.patchPool(poolEditing.value.pool.id, { ...poolForm })
-      note.value = '预算已更新'
+      await fundApi.patchPool(poolEditing.value.pool.id, payload)
+      note.value = '方向与纪律规则已更新'
     } else {
-      await fundApi.createPool({ ...poolForm })
+      await fundApi.createPool(payload)
       note.value = '已新增方向'
       await load(false)
       await nextTick()
@@ -564,12 +685,71 @@ async function savePool() {
   }
 }
 
-// Settings modal
+async function removePool(p: FundPoolView) {
+  try {
+    await showConfirmDialog({
+      title: '删除方向',
+      message: `删除「${p.pool.name}」及下属基金记录？`,
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  try {
+    await fundApi.deletePool(p.pool.id)
+    poolOpen.value = false
+    note.value = '已删除方向'
+    await load(false)
+  } catch (e) {
+    error.value = (e as Error).message
+  }
+}
+
+// Settings, WeChat SendKey, Password & Privacy Export/Delete
 function openSettings() {
   if (!data.value) return
   Object.assign(settingsForm, data.value.settings)
+  sendkeyInput.value = ''
+  showWechatGuide.value = !data.value.status.sendkey_configured
+  showPwdChange.value = false
+  pwdForm.old_password = ''
+  pwdForm.new_password = ''
   disciplineOpen.value = false
   settingsOpen.value = true
+}
+
+async function saveSendkey() {
+  if (busy.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    await fundApi.updateSendkey(sendkeyInput.value.trim())
+    sendkeyInput.value = ''
+    note.value = '个人微信 SendKey 已加密保存'
+    await load(false)
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+
+async function savePasswordChange() {
+  if (busy.value) return
+  busy.value = true
+  error.value = ''
+  try {
+    await fundApi.changePassword({ old_password: pwdForm.old_password, new_password: pwdForm.new_password })
+    pwdForm.old_password = ''
+    pwdForm.new_password = ''
+    showPwdChange.value = false
+    note.value = '登录密码已修改'
+  } catch (e) {
+    error.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
 }
 
 async function saveSettings() {
@@ -582,6 +762,7 @@ async function saveSettings() {
       report_time: settingsForm.report_time,
       daily_limit: settingsForm.daily_limit,
       discipline_notice: settingsForm.discipline_notice,
+      nickname: settingsForm.nickname,
     })
     settingsOpen.value = false
     note.value = '设置已保存'
@@ -593,6 +774,34 @@ async function saveSettings() {
   }
 }
 
+async function exportMyData() {
+  try {
+    const bundle = await fundApi.exportData()
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `fund-radar-backup-${todayDate.value}.json`
+    link.click()
+    URL.revokeObjectURL(url)
+    note.value = '已导出个人持仓 JSON 备份'
+  } catch (e) {
+    error.value = (e as Error).message
+  }
+}
+
+async function deleteMyAccount() {
+  const pwd = window.prompt('请输入当前登录密码以确认永久注销账号并清空所有数据：')
+  if (!pwd) return
+  try {
+    await fundApi.deleteAccount(pwd)
+    settingsOpen.value = false
+    emit('accountDeleted')
+  } catch (e) {
+    error.value = (e as Error).message
+  }
+}
+
 onMounted(() => {
   void load(true)
 })
@@ -600,7 +809,7 @@ onMounted(() => {
 
 <template>
   <section class="fd-shell">
-    <!-- 顶部极简总盈亏英雄条 + 右上角收起态「77纪律」 -->
+    <!-- 顶部极简总盈亏英雄条 + 右上角收起态「纪律」 -->
     <div class="fd-hero" v-if="data" :class="pnlClass(data.summary.total_est_today_profit)">
       <div class="fd-heroTop">
         <div class="fd-phase" :class="phaseBadge.cls">
@@ -616,7 +825,7 @@ onMounted(() => {
             <van-icon aria-hidden="true" name="replay" :class="{ spin: refreshing }" />
           </button>
           <button class="fd-disciplineCorner" @click="disciplineOpen = true">
-            <van-icon aria-hidden="true" name="bookmark-o" />77纪律
+            <van-icon aria-hidden="true" name="bookmark-o" />纪律
           </button>
         </div>
       </div>
@@ -686,10 +895,16 @@ onMounted(() => {
         </button>
       </div>
 
+      <!-- 空白新手状态 -->
+      <div v-if="!data.pools.length" class="panel empty">
+        <h3>还没有配置方向池</h3>
+        <p>新建一个投资方向（如机器人、红利、纳指），设置预算和自己的补仓止盈规则。</p>
+        <button class="primary" @click="openPoolModal(null)">+ 新建第一个方向</button>
+      </div>
+
       <!-- 名片式左右滑动卡片区 -->
-      <div ref="deckRef" class="fd-deck" @scroll.passive="onDeckScroll">
+      <div v-else ref="deckRef" class="fd-deck" @scroll.passive="onDeckScroll">
         <article v-for="entry in data.pools" :key="entry.pool.id" class="fd-card">
-          <!-- 名片头：方向名 + 区域色标 + 今日红绿盈亏 -->
           <div class="fd-cardHead">
             <div>
               <div class="fd-cardTitleRow">
@@ -715,17 +930,16 @@ onMounted(() => {
             </div>
           </div>
 
-          <!-- 今日核心结论条（1 行无废话） -->
           <div class="fd-actionStrip" :class="compactAction(entry).cls">
             <strong>{{ compactAction(entry).title }}</strong>
             <span>{{ compactAction(entry).sub }}</span>
           </div>
 
-          <!-- 10 格四色分层卡尺（安全金 / 日常蓝 / 博反弹紫 / 封顶灰） -->
+          <!-- 10 格四色分层卡尺 -->
           <div class="fd-rulerBox">
             <div class="fd-rulerHead">
               <span>仓位分层 <b>{{ entry.metrics.current_layers.toFixed(2) }} / {{ entry.pool.total_layers }}</b></span>
-              <button class="fd-tinyBtn" @click="openPoolModal(entry)">调参数</button>
+              <button class="fd-tinyBtn" @click="openPoolModal(entry)">调参数/规则</button>
             </div>
             <div class="fd-blocks" :style="{ gridTemplateColumns: `repeat(${entry.pool.total_layers}, minmax(0, 1fr))` }">
               <div
@@ -747,7 +961,6 @@ onMounted(() => {
             </div>
           </div>
 
-          <!-- 3 项核心指标 -->
           <div class="fd-kpiRow">
             <div>
               <span>持有</span>
@@ -759,7 +972,7 @@ onMounted(() => {
               <small v-if="entry.metrics.locked_amount > 0.01">锁 ¥{{ shortMoney(entry.metrics.locked_amount) }}</small>
             </div>
             <div>
-              <span>累计 / 25%线</span>
+              <span>累计 / {{ Math.round(entry.pool.profit_take_ratio * 100) }}%线</span>
               <b :class="pnlClass(entry.metrics.est_cumulative_profit)">
                 {{ signedMoney(entry.metrics.est_cumulative_profit) }}
               </b>
@@ -767,12 +980,10 @@ onMounted(() => {
             </div>
           </div>
 
-          <!-- 特别提示（仅在触发预警/30天A类/超5层时出现） -->
           <div v-if="entry.extra_notes.length" class="fd-alerts">
             <p v-for="tip in entry.extra_notes" :key="tip">{{ tip }}</p>
           </div>
 
-          <!-- 池内 ETF 行情 + 点开记账 -->
           <div class="fd-etfList">
             <div v-for="item in entry.items" :key="item.id" class="fd-etfItem">
               <button type="button" class="fd-etfRow" @click="toggleItem(item.id)">
@@ -841,8 +1052,7 @@ onMounted(() => {
         </article>
       </div>
 
-      <!-- 底部滑动指示点 -->
-      <div class="fd-dots" aria-label="切换方向名片">
+      <div v-if="data.pools.length > 1" class="fd-dots" aria-label="切换方向名片">
         <button
           v-for="(entry, idx) in data.pools"
           :key="entry.pool.id"
@@ -856,7 +1066,7 @@ onMounted(() => {
       <footer class="fd-footerBar">
         <span class="fd-wxStat">
           <i class="dot" :class="{ good: data.status.sendkey_configured && data.settings.notifications_enabled }"></i>
-          {{ data.settings.report_time }} 微信 · {{ data.status.quota.used }}/{{ data.status.quota.limit }}
+          {{ data.status.sendkey_configured ? `${data.settings.report_time} 微信 · ${data.status.quota.used}/${data.status.quota.limit}` : '未绑微信 · 点设置' }}
         </span>
         <div class="fd-footerBtns">
           <button :disabled="sending" @click="sendNowReport">{{ sending ? '发送中' : '发日报' }}</button>
@@ -866,7 +1076,7 @@ onMounted(() => {
       </footer>
     </template>
 
-    <!-- 抽屉：收起在一角的「77 纪律」彩色速查卡 -->
+    <!-- 抽屉：动态跟随当前卡片规则的「纪律」彩色速查卡 -->
     <van-popup
       :show="disciplineOpen"
       position="bottom"
@@ -877,52 +1087,61 @@ onMounted(() => {
     >
       <div class="sheet fd-ruleSheet">
         <div class="sectionTitle">
-          <h2>📌 77 交易纪律</h2>
+          <h2>📌 {{ activePool ? `${poolShortName(activePool.pool.name)} · 当前纪律` : '交易纪律' }}</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="disciplineOpen = false">
             <van-icon aria-hidden="true" name="cross" />
           </button>
         </div>
 
-        <div class="fd-ruleCards">
+        <div v-if="activePool" class="fd-ruleCards">
           <div class="fd-rCard dip">
-            <strong>大跌补仓 · 8层封顶</strong>
+            <strong>大跌补仓 · {{ activePool.pool.max_buy_layers }}层封顶</strong>
             <div class="fd-rGrid">
-              <span>&lt; 3%</span><b>睡 / +0.25层</b>
-              <span>3%~4%</span><b>+0.5~1层</b>
-              <span>4%~6%</span><b>+1层</b>
-              <span>6%~8%</span><b>+1.5~2层</b>
-              <span>≥ 8%</span><b>+2层（8层停）</b>
+              <template v-for="t in [...activePool.pool.rules.buy_tiers].reverse()" :key="t.drop_gte">
+                <span>跌 ≥ {{ t.drop_gte }}%</span><b>{{ formatBuyTier(t) }}</b>
+              </template>
             </div>
           </div>
 
           <div class="fd-rCard rally">
-            <strong>大涨止盈 · 仅卖满7天</strong>
+            <strong>大涨止盈 · {{ activePool.pool.rules.only_sell_eligible ? '仅卖满7天' : '不限天数' }}</strong>
             <div class="fd-rGrid">
-              <span>&lt; +2%</span><b>不卖，睡觉</b>
-              <span>+2%~4%</span><b>手动 -1层</b>
-              <span>+4%~5%</span><b>支付宝 -1/4</b>
-              <span>+5%~8%</span><b>支付宝 -1/3</b>
-              <span>≥ +8%</span><b>支付宝 -1/2</b>
+              <template v-for="t in [...activePool.pool.rules.sell_tiers].reverse()" :key="t.rise_gte">
+                <span>涨 ≥ {{ t.rise_gte }}%</span><b>{{ formatSellTier(t) }}</b>
+              </template>
             </div>
           </div>
 
           <div class="fd-rCard safe">
-            <strong>安全底仓 &amp; 25% 保收益</strong>
-            <p><b>≤ 2 层</b>无论涨多少一律不减仓。</p>
-            <p>累计赚满预算 <b>25%</b> 一键清到 <b>1 层底仓</b>（机器人 1000→留400；恒科/软件 500→留200）。</p>
+            <strong>安全底仓 &amp; 保收益线</strong>
+            <p v-if="activePool.pool.rules.safe_guard_enabled">
+              <b>≤ {{ activePool.pool.safe_min_layers }} 层</b>无论涨多少一律不减仓。
+            </p>
+            <p v-if="activePool.pool.rules.profit_take_enabled">
+              累计赚满预算 <b>{{ Math.round(activePool.pool.profit_take_ratio * 100) }}%（¥{{ shortMoney(activePool.metrics.profit_target) }}）</b>
+              一键清到 <b>{{ activePool.pool.base_layers }} 层底仓（¥{{ shortMoney(activePool.metrics.base_amount) }}）</b>。
+            </p>
           </div>
 
           <div class="fd-rCard rebound">
             <strong>仓位节奏</strong>
-            <p>安全仓 <b>2~3 层</b> ｜ 日常 <b>5 层</b> ｜ 大跌加到 <b>8 层</b>博完反弹立刻回收到 <b>5 层</b>。</p>
+            <p>
+              安全仓 <b>{{ activePool.pool.safe_min_layers }}~{{ activePool.pool.safe_max_layers }} 层</b> ｜ 日常
+              <b>{{ activePool.pool.daily_target_layers }} 层</b> ｜ 加到 <b>{{ activePool.pool.max_buy_layers }} 层</b>博完反弹回收到日常仓。
+            </p>
           </div>
         </div>
 
         <div class="fd-ruleFoot">
           <button class="linkBtn" @click="showFullNotice = !showFullNotice">
-            {{ showFullNotice ? '收起完整文字' : '查看完整备忘' }}
+            {{ showFullNotice ? '收起备忘' : '查看全文' }}
           </button>
-          <button class="secondary compactBtn" @click="openSettings">编辑公告 / 提醒时间</button>
+          <div class="fd-footActGroup">
+            <button v-if="activePool" class="secondary compactBtn" @click="disciplineOpen = false; openPoolModal(activePool); showRuleEditor = true">
+              自定义规则
+            </button>
+            <button class="secondary compactBtn" @click="openSettings">微信/公告</button>
+          </div>
         </div>
         <pre v-if="showFullNotice && data" class="disciplineText">{{ data.settings.discipline_notice }}</pre>
       </div>
@@ -1095,7 +1314,7 @@ onMounted(() => {
       </form>
     </van-popup>
 
-    <!-- 弹窗：调方向参数 -->
+    <!-- 弹窗：调方向参数 & 自定义纪律规则引擎 -->
     <van-popup
       :show="poolOpen"
       position="bottom"
@@ -1106,7 +1325,7 @@ onMounted(() => {
     >
       <form class="sheet" @submit.prevent="savePool">
         <div class="sectionTitle">
-          <h2>{{ poolEditing ? '调整方向参数' : '新增方向' }}</h2>
+          <h2>{{ poolEditing ? '调整方向与纪律规则' : '新增方向' }}</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="poolOpen = false">
             <van-icon aria-hidden="true" name="cross" />
           </button>
@@ -1124,11 +1343,60 @@ onMounted(() => {
           <label>日常仓（层）<input v-model.number="poolForm.daily_target_layers" type="number" step="0.5" min="0" max="100" required /></label>
           <label>保收益比例<input v-model.number="poolForm.profit_take_ratio" type="number" step="0.01" min="0.05" max="5" required /></label>
         </div>
-        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存' }}</button>
+
+        <button type="button" class="fd-toggleEditor" @click="showRuleEditor = !showRuleEditor">
+          <span>{{ showRuleEditor ? '收起自定义买卖阶梯' : '自定义补仓 / 止盈百分比规则（免大模型）' }}</span>
+          <van-icon aria-hidden="true" :name="showRuleEditor ? 'arrow-up' : 'arrow-down'" />
+        </button>
+
+        <div v-if="showRuleEditor" class="fd-ruleEditor">
+          <div class="quickChips">
+            <button type="button" class="chipBtn" @click="applyRulePreset('77')">77 纪律</button>
+            <button type="button" class="chipBtn" @click="applyRulePreset('grid')">均分网格</button>
+            <button type="button" class="chipBtn" @click="applyRulePreset('conservative')">保守止盈</button>
+          </div>
+          <div class="line"><span>仅卖已满期（满7天）份额</span><van-switch v-model="ruleDraft.only_sell_eligible" size="20px" /></div>
+          <div class="line"><span>≤安全仓下限一律不减仓</span><van-switch v-model="ruleDraft.safe_guard_enabled" size="20px" /></div>
+          <div class="line"><span>开启保收益线清到底仓</span><van-switch v-model="ruleDraft.profit_take_enabled" size="20px" /></div>
+
+          <div class="fd-tierHead">
+            <strong>大跌补仓档位</strong>
+            <button type="button" class="fd-tinyBtn" @click="addBuyTier">+ 加一档</button>
+          </div>
+          <div v-for="(t, i) in ruleDraft.buy_tiers" :key="'b' + i" class="fd-tierRow">
+            <span>跌≥</span>
+            <input v-model.number="t.drop_gte" type="number" step="0.5" min="0.5" max="50" required />
+            <span>% 加</span>
+            <input v-model.number="t.add_min" type="number" step="0.25" min="0.1" max="10" required />
+            <span>~</span>
+            <input v-model.number="t.add_max" type="number" step="0.25" min="0.1" max="10" required />
+            <span>层</span>
+            <button type="button" class="fd-tierDel" @click="removeBuyTier(i)">×</button>
+          </div>
+
+          <div class="fd-tierHead">
+            <strong>大涨止盈档位</strong>
+            <button type="button" class="fd-tinyBtn" @click="addSellTier">+ 加一档</button>
+          </div>
+          <div v-for="(t, i) in ruleDraft.sell_tiers" :key="'s' + i" class="fd-tierRow sell">
+            <span>涨≥</span>
+            <input v-model.number="t.rise_gte" type="number" step="0.5" min="0.5" max="50" required />
+            <span>%</span>
+            <select v-model="t.mode">
+              <option value="LAYER">减层</option>
+              <option value="FRACTION">减比例</option>
+            </select>
+            <input v-model.number="t.value" type="number" step="0.05" min="0.05" max="10" required />
+            <button type="button" class="fd-tierDel" @click="removeSellTier(i)">×</button>
+          </div>
+        </div>
+
+        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存方向与规则' }}</button>
+        <button v-if="poolEditing" type="button" class="quietBtn wide" @click="removePool(poolEditing)">删除此方向</button>
       </form>
     </van-popup>
 
-    <!-- 弹窗：提醒与纪律正文设置 -->
+    <!-- 弹窗：个人账号、微信 3 步配置向导与数据隐私 -->
     <van-popup
       :show="settingsOpen"
       position="bottom"
@@ -1137,24 +1405,75 @@ onMounted(() => {
       :style="{ maxHeight: '92dvh' }"
       @click-overlay="!busy && (settingsOpen = false)"
     >
-      <form class="sheet" @submit.prevent="saveSettings">
+      <div class="sheet">
         <div class="sectionTitle">
-          <h2>提醒与纪律设置</h2>
+          <h2>账号、微信推送与设置</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="settingsOpen = false">
             <van-icon aria-hidden="true" name="cross" />
           </button>
         </div>
-        <div class="line">
-          <span>开启 14:35 微信提醒</span>
-          <van-switch v-model="settingsForm.notifications_enabled" size="22px" />
+
+        <!-- 1. 账号信息 -->
+        <div v-if="data?.user" class="fd-setCard">
+          <div class="fd-setRow">
+            <span>当前账号</span>
+            <b>{{ data.user.masked_phone }}（30天免登录已生效）</b>
+          </div>
+          <button type="button" class="fd-tinyBtn" @click="showPwdChange = !showPwdChange">
+            {{ showPwdChange ? '收起修改密码' : '修改登录密码' }}
+          </button>
+          <form v-if="showPwdChange" class="fd-subForm" @submit.prevent="savePasswordChange">
+            <input v-model="pwdForm.old_password" type="password" required placeholder="原密码" />
+            <input v-model="pwdForm.new_password" type="password" required minlength="4" placeholder="新密码（至少4位）" />
+            <button class="secondary compactBtn" :disabled="busy">确认改密码</button>
+          </form>
         </div>
-        <div class="formRow">
-          <label>提醒时间<input v-model="settingsForm.report_time" type="time" min="09:30" max="14:58" required /></label>
-          <label>每日上限<input v-model.number="settingsForm.daily_limit" type="number" min="1" max="100" required /></label>
+
+        <!-- 2. 个人微信绑定与 3 步向导 -->
+        <div class="fd-setCard">
+          <div class="fd-setRow">
+            <span>个人微信（方糖）</span>
+            <b>{{ data?.status.sendkey_configured ? `已绑定 ${data.status.sendkey_masked || ''}` : '未绑定' }}</b>
+          </div>
+          <div class="fd-sendkeyRow">
+            <input v-model.trim="sendkeyInput" placeholder="粘贴你的 SCT... SendKey" autocomplete="off" />
+            <button type="button" class="primary compactBtn" :disabled="busy || !sendkeyInput" @click="saveSendkey">保存</button>
+            <button type="button" class="secondary compactBtn" :disabled="sending" @click="sendTestWechat">测微信</button>
+          </div>
+          <button type="button" class="fd-tinyBtn" @click="showWechatGuide = !showWechatGuide">
+            {{ showWechatGuide ? '收起教程' : '1 分钟绑定微信教程（免费 5 条/天）' }}
+          </button>
+          <ol v-if="showWechatGuide" class="fd-wxGuide">
+            <li>
+              打开 <a href="https://sct.ftqq.com/" target="_blank" rel="noopener noreferrer">方糖官网 sct.ftqq.com ↗</a>，用你自己的微信扫码登录。
+            </li>
+            <li>在控制台点击「SendKey」复制以 <code>SCT</code> 开头的一串密钥。</li>
+            <li>粘贴到上方点「保存」，再点「测微信」确认手机收到消息（密钥加密落库，仅推给你自己）。</li>
+          </ol>
         </div>
-        <label>纪律备忘全文<textarea v-model="settingsForm.discipline_notice" rows="8" required></textarea></label>
-        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存' }}</button>
-      </form>
+
+        <!-- 3. 提醒时间与纪律备忘 -->
+        <form @submit.prevent="saveSettings">
+          <div class="line">
+            <span>开启交易日自动微信日报</span>
+            <van-switch v-model="settingsForm.notifications_enabled" size="22px" />
+          </div>
+          <div class="formRow">
+            <label>提醒时间<input v-model="settingsForm.report_time" type="time" min="09:30" max="14:58" required /></label>
+            <label>昵称<input v-model="settingsForm.nickname" maxlength="40" /></label>
+          </div>
+          <label>纪律备忘全文<textarea v-model="settingsForm.discipline_notice" rows="5" required></textarea></label>
+          <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存设置' }}</button>
+        </form>
+
+        <!-- 4. 隐私与数据自主权 -->
+        <div class="fd-privacyBar">
+          <button type="button" class="linkBtn" @click="exportMyData">导出全部数据 (JSON)</button>
+          <button v-if="data?.user && !data.user.is_owner" type="button" class="linkBtn dangerLink" @click="deleteMyAccount">
+            注销并清空账号
+          </button>
+        </div>
+      </div>
     </van-popup>
   </section>
 </template>

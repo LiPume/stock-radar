@@ -1,11 +1,17 @@
-"""Deterministic 77 trading discipline engine, FIFO lot accounting, and 7-day hold checks."""
+"""Deterministic declarative trading discipline engine, FIFO lot accounting, and 7-day hold checks.
+
+Supports both the built-in 77 discipline preset and arbitrary user-defined percentage/layer tiers
+without requiring any LLM at runtime.
+"""
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 
-from scripts.market_probe import SHANGHAI, is_trading_day as sse_is_trading_day
+from scripts.market_probe import is_trading_day as sse_is_trading_day
+from .db import DEFAULT_77_RULES
 
 
 def is_cn_trading_day(day: date) -> tuple[bool, bool]:
@@ -49,7 +55,6 @@ def sell_confirm_date(as_of: date) -> date:
 def earliest_eligible_sell_date(confirm_date: date, min_hold_days: int) -> date:
     """Earliest trading day after `confirm_date` whose redemption confirm satisfies min_hold_days."""
     cursor = current_or_next_trading_day(confirm_date + timedelta(days=1))
-    # Cap search defensively at min_hold_days + 30 days.
     for _ in range(max(min_hold_days + 30, 45)):
         if is_cn_trading_day(cursor)[0]:
             redeem_confirm = next_trading_day(cursor)
@@ -62,11 +67,10 @@ def earliest_eligible_sell_date(confirm_date: date, min_hold_days: int) -> date:
 def evaluate_lot_eligibility(confirm_date: date, min_hold_days: int, as_of: date) -> dict:
     """Check whether a buy lot is free of punitive short-term redemption fee on `as_of`.
 
-    Rule 4 explicitly excludes shares bought yesterday (confirmed today) or still unconfirmed.
+    Explicitly excludes shares bought yesterday (confirmed today) or still unconfirmed.
     """
     redeem_confirm = sell_confirm_date(as_of)
     held_days = (redeem_confirm - confirm_date).days
-    # Strictly require confirm_date < as_of so yesterday's buy (confirmed today) is never counted.
     eligible = confirm_date < as_of and held_days >= min_hold_days
     eligible_date = earliest_eligible_sell_date(confirm_date, min_hold_days)
     days_remaining = 0 if eligible else max(1, (eligible_date - as_of).days)
@@ -99,8 +103,6 @@ def compute_fifo_remainings(transactions: Iterable[object]) -> dict[int, float]:
         elif tx.direction == "SELL":
             need = round(max(0.0, float(tx.amount)), 2)
             remainings[tx.id] = 0.0
-            # Pass 1: strictly confirmed before the sell date (FIFO by confirm_date, id)
-            # Pass 2: fallback to any remaining lot if user recorded a full liquidation
             for strict_confirmed in (True, False):
                 if need <= 1e-6:
                     break
@@ -116,6 +118,84 @@ def compute_fifo_remainings(transactions: Iterable[object]) -> dict[int, float]:
                     remainings[buy_tx.id] = round(avail - deduct, 2)
                     need = round(need - deduct, 2)
     return remainings
+
+
+def _fraction_label(value: float) -> tuple[str, str]:
+    known = [
+        (0.5, "1/2", "减仓 1/2"),
+        (1.0 / 3.0, "1/3", "减仓 1/3"),
+        (0.25, "1/4", "减仓 1/4"),
+        (0.2, "1/5", "减仓 1/5"),
+        (0.75, "3/4", "减仓 3/4"),
+        (1.0, "ALL", "全部清仓"),
+    ]
+    for target, code, text in known:
+        if abs(value - target) < 0.015:
+            return code, text
+    pct = round(value * 100)
+    return f"{pct}%", f"减仓 {pct}%"
+
+
+def normalize_rules(raw: Mapping | None) -> dict:
+    """Validate and normalize declarative pool trading rules."""
+    base = deepcopy(DEFAULT_77_RULES)
+    if not raw or not isinstance(raw, Mapping):
+        return base
+
+    preset = str(raw.get("preset") or base["preset"]).strip()[:32] or "custom"
+    only_sell_eligible = bool(raw.get("only_sell_eligible", base["only_sell_eligible"]))
+    safe_guard_enabled = bool(raw.get("safe_guard_enabled", base["safe_guard_enabled"]))
+    profit_take_enabled = bool(raw.get("profit_take_enabled", base["profit_take_enabled"]))
+    mild_dip = float(raw.get("mild_dip_layers", base["mild_dip_layers"]))
+    if mild_dip < 0 or mild_dip > 10:
+        raise ValueError("小跌参考补仓层数须在 0~10 之间")
+
+    buy_tiers = []
+    raw_buys = raw.get("buy_tiers") if "buy_tiers" in raw else base["buy_tiers"]
+    if not isinstance(raw_buys, list) or len(raw_buys) > 12:
+        raise ValueError("补仓档位须为 0~12 条规则列表")
+    for tier in raw_buys:
+        if not isinstance(tier, Mapping):
+            raise ValueError("补仓档位格式无效")
+        drop_gte = round(float(tier["drop_gte"]), 2)
+        add_min = round(float(tier["add_min"]), 2)
+        add_max = round(float(tier.get("add_max", add_min)), 2)
+        if not (0.1 <= drop_gte <= 50.0) or not (0.05 <= add_min <= 20.0) or add_max < add_min or add_max > 20.0:
+            raise ValueError("补仓档位参数超出合理范围")
+        buy_tiers.append({"drop_gte": drop_gte, "add_min": add_min, "add_max": add_max})
+    buy_tiers.sort(key=lambda t: t["drop_gte"], reverse=True)
+
+    sell_tiers = []
+    raw_sells = raw.get("sell_tiers") if "sell_tiers" in raw else base["sell_tiers"]
+    if not isinstance(raw_sells, list) or len(raw_sells) > 12:
+        raise ValueError("止盈档位须为 0~12 条规则列表")
+    for tier in raw_sells:
+        if not isinstance(tier, Mapping):
+            raise ValueError("止盈档位格式无效")
+        rise_gte = round(float(tier["rise_gte"]), 2)
+        mode = str(tier.get("mode", "FRACTION")).upper()
+        value = float(tier["value"])
+        if not (0.1 <= rise_gte <= 50.0) or mode not in ("LAYER", "FRACTION"):
+            raise ValueError("止盈档位参数无效")
+        if mode == "LAYER" and not (0.05 <= value <= 20.0):
+            raise ValueError("按层减仓层数须在 0.05~20 之间")
+        if mode == "FRACTION" and not (0.05 <= value <= 1.0):
+            raise ValueError("按比例减仓比例须在 0.05~1.0 之间")
+        label = str(tier.get("label") or "").strip()[:40]
+        if not label:
+            label = f"手动减仓 {value:g} 层" if mode == "LAYER" else _fraction_label(value)[1]
+        sell_tiers.append({"rise_gte": rise_gte, "mode": mode, "value": round(value, 4), "label": label})
+    sell_tiers.sort(key=lambda t: t["rise_gte"], reverse=True)
+
+    return {
+        "preset": preset,
+        "only_sell_eligible": only_sell_eligible,
+        "safe_guard_enabled": safe_guard_enabled,
+        "profit_take_enabled": profit_take_enabled,
+        "mild_dip_layers": round(mild_dip, 2),
+        "buy_tiers": buy_tiers,
+        "sell_tiers": sell_tiers,
+    }
 
 
 @dataclass(frozen=True)
@@ -134,6 +214,7 @@ class PoolConfig:
     base_layers: float = 1.0
     notes: str = ""
     enabled: bool = True
+    rules: dict | None = None
 
 
 def _round2(value: float) -> float:
@@ -190,13 +271,11 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
     current_value = _round2(max(0.0, float(item.current_value or 0.0)))
     cumulative_profit = _round2(float(item.cumulative_profit or 0.0))
 
-    # Map lot eligibility onto current market value (if lots exist, scale/cap cleanly to current_value).
     total_lots_remaining = raw_eligible + raw_locked
     if current_value <= 0.0:
         eligible_sell_amount = 0.0
         locked_amount = 0.0
     elif total_lots_remaining <= 0.005:
-        # No open BUY lots tracked yet: conservatively treat as locked until user records lot date.
         eligible_sell_amount = 0.0
         locked_amount = current_value
     else:
@@ -204,7 +283,9 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
         eligible_sell_amount = _round2(min(current_value, current_value * ratio))
         locked_amount = _round2(max(0.0, current_value - eligible_sell_amount))
 
-    quote_ok = bool(quote and quote.get("error") is None and quote.get("change_pct") is not None and quote.get("price") is not None)
+    quote_ok = bool(
+        quote and quote.get("error") is None and quote.get("change_pct") is not None and quote.get("price") is not None
+    )
     change_pct = float(quote["change_pct"]) if quote_ok else None
     est_today_profit = _round2(current_value * change_pct / 100.0) if (quote_ok and change_pct is not None) else 0.0
     est_cumulative_profit = _round2(cumulative_profit + est_today_profit)
@@ -219,7 +300,9 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
         "fund_code": item.fund_code or "",
         "share_class": item.share_class or "C",
         "proxy_etf_code": item.proxy_etf_code,
-        "proxy_etf_name": (quote.get("name") if quote_ok and quote.get("name") else None) or item.proxy_etf_name or item.proxy_etf_code,
+        "proxy_etf_name": (quote.get("name") if quote_ok and quote.get("name") else None)
+        or item.proxy_etf_name
+        or item.proxy_etf_code,
         "default_hold_days": int(item.default_hold_days or 7),
         "current_value": current_value,
         "cumulative_profit": cumulative_profit,
@@ -252,12 +335,6 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
 
 
 def _select_reference_quote(evaluated_items: list[dict]) -> dict | None:
-    """Pick the triggering ETF quote within a pool while preserving all ETFs for display.
-
-    - All down -> deepest dip (catch the strongest buy-the-dip signal).
-    - All up -> strongest rally (catch the strongest take-profit signal).
-    - Mixed -> largest absolute move.
-    """
     valid = [item for item in evaluated_items if item["enabled"] and item["quote"]["ok"]]
     if not valid:
         return None
@@ -283,10 +360,10 @@ def evaluate_pool(
     quotes: Mapping[str, Mapping],
     as_of: date,
 ) -> dict:
-    """Evaluate one strategy direction pool under the exact 77 discipline rules."""
+    """Evaluate one strategy direction pool under its declarative discipline rules."""
+    rules = normalize_rules(pool.rules)
     evaluated_items = [
-        evaluate_item(item, txs, quotes.get(item.proxy_etf_code), as_of)
-        for item, txs in items_with_txs
+        evaluate_item(item, txs, quotes.get(item.proxy_etf_code), as_of) for item, txs in items_with_txs
     ]
     active_items = [i for i in evaluated_items if i["enabled"]]
     layer_amount = _round2(pool.total_budget / max(1, pool.total_layers))
@@ -303,35 +380,35 @@ def evaluate_pool(
     profit_progress_pct = round(est_cumulative_profit / profit_target * 100.0, 1) if profit_target > 0 else 0.0
     safe_floor_amount = _round2(pool.safe_min_layers * layer_amount)
     base_amount = _round2(pool.base_layers * layer_amount)
+    take_pct_label = f"{round(pool.profit_take_ratio * 100):g}%"
 
     ref = _select_reference_quote(evaluated_items)
     missing_etfs = [i["proxy_etf_code"] for i in active_items if not i["quote"]["ok"]]
 
-    # Notes & alerts shared across branches
     extra_notes: list[str] = []
     near_profit_warning = False
     for it in active_items:
         for ready in it["special_30d_ready"]:
             extra_notes.append(f"{it['name']}有 {ready['amount']:.0f} 元 A 类份额已满 30 天，可免赎回费清掉")
 
-    # Priority 1: 25% profit protection line (清到底仓 1 层)
-    if est_cumulative_profit >= profit_target and current_value > base_amount + 0.01:
+    # Priority 1: Profit protection line
+    if rules["profit_take_enabled"] and est_cumulative_profit >= profit_target and current_value > base_amount + 0.01:
         need_sell = _round2(max(0.0, current_value - base_amount))
-        free_sell = _round2(min(need_sell, eligible_sell_amount))
+        free_sell = _round2(min(need_sell, eligible_sell_amount if rules["only_sell_eligible"] else need_sell))
         locked_part = _round2(max(0.0, need_sell - free_sell))
         detail = (
-            f"预估累计收益 {est_cumulative_profit:+.2f} 元已达 25% 保收益线（{profit_target:.0f} 元），"
-            f"建议一键清到底仓 1 层（留 {base_amount:.0f} 元），需卖出约 {need_sell:.0f} 元。"
+            f"预估累计收益 {est_cumulative_profit:+.2f} 元已达 {take_pct_label} 保收益线（{profit_target:.0f} 元），"
+            f"建议一键清到底仓 {pool.base_layers:g} 层（留 {base_amount:.0f} 元），需卖出约 {need_sell:.0f} 元。"
         )
-        if locked_part > 0.01:
+        if rules["only_sell_eligible"] and locked_part > 0.01:
             detail += f" 其中已满期免手续费可卖 {free_sell:.0f} 元，另有 {locked_part:.0f} 元未满期需留意费率。"
         else:
-            detail += f" 已满期免手续费份额充足（{eligible_sell_amount:.0f} 元）。"
+            detail += f" 可卖份额充足（{eligible_sell_amount:.0f} 元）。"
         decision = {
             "action": "TAKE_PROFIT_25",
             "severity": "ALERT",
             "has_action": True,
-            "headline": f"🚨 触发 25% 保收益线，清到底仓 1 层（留 {base_amount:.0f} 元）",
+            "headline": f"🚨 触发 {take_pct_label} 保收益线，清到底仓 {pool.base_layers:g} 层（留 {base_amount:.0f} 元）",
             "detail": detail,
             "suggested_min_amount": free_sell,
             "suggested_max_amount": need_sell,
@@ -351,17 +428,21 @@ def evaluate_pool(
             "sell_fraction": None,
         }
     else:
-        if est_cumulative_profit >= profit_warn:
+        if rules["profit_take_enabled"] and est_cumulative_profit >= profit_warn:
             near_profit_warning = True
             extra_notes.append(
-                f"接近 25% 保收益线：预估累计收益 {est_cumulative_profit:+.2f} 元 / 目标 {profit_target:.0f} 元"
+                f"接近 {take_pct_label} 保收益线：预估累计收益 {est_cumulative_profit:+.2f} 元 / 目标 {profit_target:.0f} 元"
             )
 
         chg = float(ref["change_pct"])
         ref_label = f"{ref['etf_name']}({ref['etf_code']}) {chg:+.2f}%"
+        buy_tiers = rules["buy_tiers"]
+        sell_tiers = rules["sell_tiers"]
+        min_buy_drop = buy_tiers[-1]["drop_gte"] if buy_tiers else 999.0
+        min_sell_rise = sell_tiers[-1]["rise_gte"] if sell_tiers else 999.0
 
         if chg < 0:
-            # Down day: buy-the-dip discipline
+            drop_abs = abs(chg)
             if current_layers >= pool.max_buy_layers - 1e-6:
                 decision = {
                     "action": "HOLD_MAX_LAYERS",
@@ -371,37 +452,33 @@ def evaluate_pool(
                     "detail": f"参考 {ref_label}；当前仓位 {current_layers:.2f} 层已触及 {pool.max_buy_layers:g} 层上限，按纪律继续下跌不再补仓。",
                     "suggested_min_amount": 0.0,
                     "suggested_max_amount": 0.0,
-                    "suggested_layers_text": "0 层（已满 8 层上限）",
+                    "suggested_layers_text": f"0 层（已满 {pool.max_buy_layers:g} 层上限）",
                     "sell_fraction": None,
                 }
             else:
                 room_layers = round(max(0.0, pool.max_buy_layers - current_layers), 2)
                 room_amount = _round2(room_layers * layer_amount)
-                if chg <= -8.0:
-                    tier_label, lo, hi, strong = "大跌 ≥ 8%", 2.0, 2.0, True
-                elif chg <= -6.0:
-                    tier_label, lo, hi, strong = "大跌 6%~8%", 1.5, 2.0, True
-                elif chg <= -4.0:
-                    tier_label, lo, hi, strong = "大跌 4%~6%", 1.0, 1.0, True
-                elif chg <= -3.0:
-                    tier_label, lo, hi, strong = "大跌 3%~4%", 0.5, 1.0, True
-                else:
-                    tier_label, lo, hi, strong = "跌幅 < 3%", 0.0, 0.25, False
-
-                if not strong:
-                    opt_amt = _round2(min(0.25, room_layers) * layer_amount)
+                matched_buy = next((t for t in buy_tiers if drop_abs >= t["drop_gte"]), None)
+                if matched_buy is None:
+                    mild = float(rules["mild_dip_layers"])
+                    opt_amt = _round2(min(mild, room_layers) * layer_amount) if mild > 0 else 0.0
+                    opt_text = f"或轻补 {mild:g} 层" if mild > 0 else ""
                     decision = {
                         "action": "WATCH_DIP",
                         "severity": "OK",
                         "has_action": False,
-                        "headline": f"😴 小跌（{chg:+.2f}%），安心睡觉或轻补 0.25 层",
-                        "detail": f"参考 {ref_label}（{tier_label}）；当前 {current_layers:.2f} 层，按纪律可睡觉，或视盘面补 0.25 层（约 {opt_amt:.0f} 元）。",
+                        "headline": f"😴 小跌（{chg:+.2f}%），安心睡觉{opt_text}",
+                        "detail": (
+                            f"参考 {ref_label}（跌幅不足 {min_buy_drop:g}%）；当前 {current_layers:.2f} 层，"
+                            + (f"按纪律可睡觉，或视盘面补 {mild:g} 层（约 {opt_amt:.0f} 元）。" if mild > 0 else "未达补仓阈值，保持观望。")
+                        ),
                         "suggested_min_amount": 0.0,
                         "suggested_max_amount": opt_amt,
-                        "suggested_layers_text": "睡觉 / 0.25 层",
+                        "suggested_layers_text": f"睡觉 / {mild:g} 层" if mild > 0 else "0 层（睡觉）",
                         "sell_fraction": None,
                     }
                 else:
+                    lo, hi = matched_buy["add_min"], matched_buy["add_max"]
                     eff_lo = round(min(lo, room_layers), 2)
                     eff_hi = round(min(hi, room_layers), 2)
                     amt_lo = _round2(eff_lo * layer_amount)
@@ -420,28 +497,27 @@ def evaluate_pool(
                         "severity": "BUY",
                         "has_action": True,
                         "headline": f"🟢 触发补仓纪律：{layers_txt}（{money_txt}）",
-                        "detail": f"参考 {ref_label}（{tier_label}）；当前 {current_layers:.2f} 层，建议{layers_txt}（{money_txt}）{cap_note}。",
+                        "detail": f"参考 {ref_label}（大跌 ≥ {matched_buy['drop_gte']:g}%）；当前 {current_layers:.2f} 层，建议{layers_txt}（{money_txt}）{cap_note}。",
                         "suggested_min_amount": amt_lo,
                         "suggested_max_amount": amt_hi,
                         "suggested_layers_text": layers_txt,
                         "sell_fraction": None,
                     }
-        elif chg < 2.0:
-            # Mild rally or flat (< +2.0%): sleep
-            decision = {
-                "action": "SLEEP",
-                "severity": "OK",
-                "has_action": False,
-                "headline": "😴 平时微涨/震荡（< +2.0%），安心睡觉",
-                "detail": f"参考 {ref_label}，未达 +2.0% 止盈触发线，今日无操作信号。",
-                "suggested_min_amount": 0.0,
-                "suggested_max_amount": 0.0,
-                "suggested_layers_text": "0 层（睡觉）",
-                "sell_fraction": None,
-            }
         else:
-            # Rally >= +2.0%: take-profit discipline with safe-position and 7-day hard guards
-            if current_layers <= pool.safe_min_layers + 1e-6:
+            matched_sell = next((t for t in sell_tiers if chg >= t["rise_gte"]), None)
+            if matched_sell is None:
+                decision = {
+                    "action": "SLEEP",
+                    "severity": "OK",
+                    "has_action": False,
+                    "headline": f"😴 平时微涨/震荡（< +{min_sell_rise:g}%），安心睡觉",
+                    "detail": f"参考 {ref_label}，未达 +{min_sell_rise:g}% 止盈触发线，今日无操作信号。",
+                    "suggested_min_amount": 0.0,
+                    "suggested_max_amount": 0.0,
+                    "suggested_layers_text": "0 层（睡觉）",
+                    "sell_fraction": None,
+                }
+            elif rules["safe_guard_enabled"] and current_layers <= pool.safe_min_layers + 1e-6:
                 decision = {
                     "action": "HOLD_SAFE",
                     "severity": "OK",
@@ -453,55 +529,61 @@ def evaluate_pool(
                     "suggested_layers_text": "不减仓（安全仓保护）",
                     "sell_fraction": None,
                 }
-            elif eligible_sell_amount <= 0.01:
-                decision = {
-                    "action": "HOLD_LOCKED",
-                    "severity": "MUTED",
-                    "has_action": False,
-                    "headline": "🔒 无满 7 天免手续费份额，今日睡觉",
-                    "detail": f"参考 {ref_label}；当前 {current_layers:.2f} 层，但已满 7 天可免手续费卖出份额为 0 元（锁定期 {locked_amount:.0f} 元），按纪律不做未满 7 天 T。",
-                    "suggested_min_amount": 0.0,
-                    "suggested_max_amount": 0.0,
-                    "suggested_layers_text": "0 元（等待满 7 天）",
-                    "sell_fraction": None,
-                }
             else:
-                if chg >= 8.0:
-                    tier_label, frac_code, frac_text, raw_sell = "大涨 ≥ 8%", "1/2", "减仓 1/2", _round2(eligible_sell_amount * 0.5)
-                elif chg >= 5.0:
-                    tier_label, frac_code, frac_text, raw_sell = "大涨 5%~8%", "1/3", "减仓 1/3", _round2(eligible_sell_amount / 3.0)
-                elif chg >= 4.0:
-                    tier_label, frac_code, frac_text, raw_sell = "大涨 4%~5%", "1/4", "减仓 1/4", _round2(eligible_sell_amount * 0.25)
+                sell_pool_base = eligible_sell_amount if rules["only_sell_eligible"] else current_value
+                if sell_pool_base <= 0.01:
+                    decision = {
+                        "action": "HOLD_LOCKED",
+                        "severity": "MUTED",
+                        "has_action": False,
+                        "headline": "🔒 无满 7 天免手续费份额，今日睡觉",
+                        "detail": f"参考 {ref_label}；当前 {current_layers:.2f} 层，但已满 7 天可免手续费卖出份额为 0 元（锁定期 {locked_amount:.0f} 元），按纪律不做未满 7 天 T。",
+                        "suggested_min_amount": 0.0,
+                        "suggested_max_amount": 0.0,
+                        "suggested_layers_text": "0 元（等待满 7 天）",
+                        "sell_fraction": None,
+                    }
                 else:
-                    tier_label, frac_code, frac_text, raw_sell = (
-                        "涨 2%~4%",
-                        "MANUAL_1_LAYER",
-                        "手动减仓 1 层",
-                        _round2(min(layer_amount, eligible_sell_amount)),
+                    if matched_sell["mode"] == "LAYER":
+                        target_amt = _round2(matched_sell["value"] * layer_amount)
+                        raw_sell = _round2(min(target_amt, sell_pool_base))
+                        frac_code = f"MANUAL_{matched_sell['value']:g}_LAYER" if matched_sell["value"] != 1.0 else "MANUAL_1_LAYER"
+                        frac_text = matched_sell["label"]
+                        alipay_hint = "（手动输入金额，仅卖满 7 天部分）" if rules["only_sell_eligible"] else "（手动输入金额）"
+                    else:
+                        frac_code, default_text = _fraction_label(matched_sell["value"])
+                        frac_text = matched_sell["label"] or default_text
+                        raw_sell = _round2(sell_pool_base * matched_sell["value"])
+                        alipay_hint = (
+                            f"（支付宝选 {frac_code}，仅针对满 7 天部分）"
+                            if rules["only_sell_eligible"]
+                            else f"（支付宝选 {frac_code}）"
+                        )
+
+                    max_above_safe = (
+                        _round2(max(0.0, current_value - safe_floor_amount))
+                        if rules["safe_guard_enabled"]
+                        else current_value
                     )
+                    safe_sell = _round2(min(raw_sell, max_above_safe))
+                    safe_note = ""
+                    if rules["safe_guard_enabled"] and raw_sell > max_above_safe + 0.01:
+                        safe_note = f"；为守住 {pool.safe_min_layers:g} 层安全仓（{safe_floor_amount:.0f} 元），建议实际最多减约 {safe_sell:.0f} 元"
+                    decision = {
+                        "action": "SELL_RALLY",
+                        "severity": "SELL",
+                        "has_action": True,
+                        "headline": f"🔴 触发止盈纪律：{frac_text}（约 {safe_sell:.0f} 元）",
+                        "detail": (
+                            f"参考 {ref_label}（大涨 ≥ {matched_sell['rise_gte']:g}%）；当前 {current_layers:.2f} 层，"
+                            f"可卖 {sell_pool_base:.0f} 元，建议{frac_text}{alipay_hint}，折合约 {raw_sell:.0f} 元{safe_note}。"
+                        ),
+                        "suggested_min_amount": safe_sell,
+                        "suggested_max_amount": raw_sell,
+                        "suggested_layers_text": frac_text,
+                        "sell_fraction": frac_code,
+                    }
 
-                max_above_safe = _round2(max(0.0, current_value - safe_floor_amount))
-                safe_sell = _round2(min(raw_sell, max_above_safe))
-                safe_note = ""
-                if raw_sell > max_above_safe + 0.01:
-                    safe_note = f"；为守住 {pool.safe_min_layers:g} 层安全仓（{safe_floor_amount:.0f} 元），建议实际最多减约 {safe_sell:.0f} 元"
-                alipay_hint = "（手动输入金额，仅卖满 7 天部分）" if frac_code == "MANUAL_1_LAYER" else f"（支付宝选 {frac_code}，仅针对满 7 天部分）"
-                decision = {
-                    "action": "SELL_RALLY",
-                    "severity": "SELL",
-                    "has_action": True,
-                    "headline": f"🔴 触发止盈纪律：{frac_text}（约 {safe_sell:.0f} 元）",
-                    "detail": (
-                        f"参考 {ref_label}（{tier_label}）；当前 {current_layers:.2f} 层，满 7 天可卖 {eligible_sell_amount:.0f} 元，"
-                        f"建议{frac_text}{alipay_hint}，折合满 7 天部分约 {raw_sell:.0f} 元{safe_note}。"
-                    ),
-                    "suggested_min_amount": safe_sell,
-                    "suggested_max_amount": raw_sell,
-                    "suggested_layers_text": frac_text,
-                    "sell_fraction": frac_code,
-                }
-
-        # Rule 6: above 5-layer daily target -> remind to recycle bullets on rebound
         if current_layers > pool.daily_target_layers + 0.05 and chg >= 1.0:
             extra_notes.append(
                 f"当前 {current_layers:.2f} 层高于 {pool.daily_target_layers:g} 层日常仓，博完反弹注意回收子弹退回 {pool.daily_target_layers:g} 层左右"
@@ -525,6 +607,7 @@ def evaluate_pool(
             "profit_take_ratio": pool.profit_take_ratio,
             "profit_warn_ratio": pool.profit_warn_ratio,
             "base_layers": pool.base_layers,
+            "rules": rules,
             "notes": pool.notes,
             "enabled": pool.enabled,
         },

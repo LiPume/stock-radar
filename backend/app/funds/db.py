@@ -1,10 +1,12 @@
-"""Independent SQLite database for the personal fund discipline module.
+"""Independent multi-user SQLite database for the personal fund discipline module.
 
 Physical isolation: never touches Dad's stock_radar.db schema or Alembic history.
+Supports lossless in-place migration from v1 single-user `fund_radar.db` to multi-user.
 """
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import json
 import os
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -17,6 +19,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    UniqueConstraint,
     create_engine,
     event,
     select,
@@ -25,7 +28,67 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from .crypto import encrypt_secret, resolve_master_key
+
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+DEFAULT_77_RULES: dict = {
+    "preset": "77",
+    "only_sell_eligible": True,
+    "safe_guard_enabled": True,
+    "profit_take_enabled": True,
+    "mild_dip_layers": 0.25,
+    "buy_tiers": [
+        {"drop_gte": 8.0, "add_min": 2.0, "add_max": 2.0},
+        {"drop_gte": 6.0, "add_min": 1.5, "add_max": 2.0},
+        {"drop_gte": 4.0, "add_min": 1.0, "add_max": 1.0},
+        {"drop_gte": 3.0, "add_min": 0.5, "add_max": 1.0},
+    ],
+    "sell_tiers": [
+        {"rise_gte": 8.0, "mode": "FRACTION", "value": 0.5, "label": "减仓 1/2"},
+        {"rise_gte": 5.0, "mode": "FRACTION", "value": 1.0 / 3.0, "label": "减仓 1/3"},
+        {"rise_gte": 4.0, "mode": "FRACTION", "value": 0.25, "label": "减仓 1/4"},
+        {"rise_gte": 2.0, "mode": "LAYER", "value": 1.0, "label": "手动减仓 1 层"},
+    ],
+}
+
+RULE_PRESETS: dict[str, dict] = {
+    "77": DEFAULT_77_RULES,
+    "grid": {
+        "preset": "grid",
+        "only_sell_eligible": True,
+        "safe_guard_enabled": True,
+        "profit_take_enabled": True,
+        "mild_dip_layers": 0.0,
+        "buy_tiers": [
+            {"drop_gte": 5.0, "add_min": 2.0, "add_max": 2.0},
+            {"drop_gte": 3.0, "add_min": 1.0, "add_max": 1.0},
+            {"drop_gte": 1.5, "add_min": 0.5, "add_max": 0.5},
+        ],
+        "sell_tiers": [
+            {"rise_gte": 5.0, "mode": "LAYER", "value": 2.0, "label": "手动减仓 2 层"},
+            {"rise_gte": 3.0, "mode": "LAYER", "value": 1.0, "label": "手动减仓 1 层"},
+            {"rise_gte": 1.5, "mode": "LAYER", "value": 0.5, "label": "手动减仓 0.5 层"},
+        ],
+    },
+    "conservative": {
+        "preset": "conservative",
+        "only_sell_eligible": True,
+        "safe_guard_enabled": True,
+        "profit_take_enabled": True,
+        "mild_dip_layers": 0.0,
+        "buy_tiers": [
+            {"drop_gte": 6.0, "add_min": 1.5, "add_max": 1.5},
+            {"drop_gte": 4.0, "add_min": 1.0, "add_max": 1.0},
+            {"drop_gte": 2.5, "add_min": 0.5, "add_max": 0.5},
+        ],
+        "sell_tiers": [
+            {"rise_gte": 6.0, "mode": "FRACTION", "value": 0.5, "label": "减仓 1/2"},
+            {"rise_gte": 3.5, "mode": "FRACTION", "value": 0.3333, "label": "减仓 1/3"},
+            {"rise_gte": 1.5, "mode": "FRACTION", "value": 0.25, "label": "减仓 1/4"},
+        ],
+    },
+}
 
 DEFAULT_DISCIPLINE_NOTICE = """77 交易纪律（个人基金监控 · 总预算 8,000 元，债基与黄金不纳入本系统）
 
@@ -57,6 +120,12 @@ DEFAULT_DISCIPLINE_NOTICE = """77 交易纪律（个人基金监控 · 总预算
 • 2~3 层是安全仓，平时保持 5 层左右玩；遇到大跌加到 8 层博完反弹，要立刻回收子弹退回 5 层左右日常仓。
 • 只有设定交易纪律约束自己，大跌才不恐慌，大涨才不贪心，稳稳把收益落袋。"""
 
+GENERIC_DISCIPLINE_NOTICE = """我的个人基金交易纪律
+
+• 为每个投资方向设置固定总预算并平均分成 10 层，按纪律分批加减仓。
+• 可以在每个方向名片的「调参数」里自定义大跌补仓档位、大涨止盈档位、安全仓保护与保收益线。
+• 建议开启「仅卖满 7 天」避免 1.5% 短期高额赎回费，并绑定个人微信每天 14:35 提醒。"""
+
 
 def fund_timestamp() -> str:
     return datetime.now(SHANGHAI).isoformat(timespec="seconds")
@@ -66,11 +135,40 @@ class FundBase(DeclarativeBase):
     pass
 
 
-class FundPool(FundBase):
-    __tablename__ = "fund_pools"
+class FundUser(FundBase):
+    __tablename__ = "fund_users"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    slug: Mapped[str] = mapped_column(String(64), unique=True)
+    phone: Mapped[str] = mapped_column(String(24), unique=True, index=True)
+    nickname: Mapped[str] = mapped_column(String(64), default="")
+    password_hash: Mapped[str] = mapped_column(Text, default="")
+    is_owner: Mapped[bool] = mapped_column(Boolean, default=False)
+    sendkey_encrypted: Mapped[str] = mapped_column(Text, default="")
+    notifications_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    report_time: Mapped[str] = mapped_column(String(8), default="14:35")
+    daily_limit: Mapped[int] = mapped_column(Integer, default=5)
+    discipline_notice: Mapped[str] = mapped_column(Text, default=GENERIC_DISCIPLINE_NOTICE)
+    created_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+    updated_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+
+
+class FundSession(FundBase):
+    __tablename__ = "fund_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("fund_users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+    last_used_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+    expires_at: Mapped[str] = mapped_column(String(40))
+
+
+class FundPool(FundBase):
+    __tablename__ = "fund_pools"
+    __table_args__ = (UniqueConstraint("user_id", "slug", name="uq_fund_pools_user_slug"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("fund_users.id", ondelete="CASCADE"), index=True, default=1)
+    slug: Mapped[str] = mapped_column(String(64))
     name: Mapped[str] = mapped_column(String(80))
     total_budget: Mapped[float] = mapped_column(Float)
     total_layers: Mapped[int] = mapped_column(Integer, default=10)
@@ -81,6 +179,7 @@ class FundPool(FundBase):
     profit_take_ratio: Mapped[float] = mapped_column(Float, default=0.25)
     profit_warn_ratio: Mapped[float] = mapped_column(Float, default=0.225)
     base_layers: Mapped[float] = mapped_column(Float, default=1.0)
+    rules_json: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=None)
     notes: Mapped[str] = mapped_column(Text, default="")
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
@@ -126,6 +225,8 @@ class FundTransaction(FundBase):
 
 
 class FundQuote(FundBase):
+    """Global shared ETF quote cache across all users."""
+
     __tablename__ = "fund_quotes"
 
     etf_code: Mapped[str] = mapped_column(String(24), primary_key=True)
@@ -146,9 +247,10 @@ class FundReport(FundBase):
     __tablename__ = "fund_reports"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("fund_users.id", ondelete="CASCADE"), index=True, default=1)
     trade_date: Mapped[str] = mapped_column(String(16), index=True)
     trigger_type: Mapped[str] = mapped_column(String(24))  # scheduled | manual | test
-    slot_key: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
+    slot_key: Mapped[str | None] = mapped_column(String(80), unique=True, nullable=True)
     evaluated_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
     title: Mapped[str] = mapped_column(String(200))
     body: Mapped[str] = mapped_column(Text)
@@ -160,6 +262,7 @@ class FundDelivery(FundBase):
     __tablename__ = "fund_deliveries"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("fund_users.id", ondelete="CASCADE"), index=True, default=1)
     report_id: Mapped[int | None] = mapped_column(ForeignKey("fund_reports.id", ondelete="SET NULL"), nullable=True)
     trade_date: Mapped[str] = mapped_column(String(16), index=True)
     trigger_type: Mapped[str] = mapped_column(String(24))
@@ -173,6 +276,8 @@ class FundDelivery(FundBase):
 
 
 class FundSetting(FundBase):
+    """Legacy v1 single-row settings table retained for backwards-compatible upgrade."""
+
     __tablename__ = "fund_settings"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -204,6 +309,7 @@ class FundDB:
         if parsed.get_backend_name() != "sqlite":
             raise ValueError("FUND_DATABASE_URL must identify a SQLite database")
         options = {}
+        self.db_file = parsed.database or ":memory:"
         if parsed.database in (None, "", ":memory:"):
             options["poolclass"] = StaticPool
         else:
@@ -211,6 +317,7 @@ class FundDB:
         self.engine = create_engine(url, connect_args={"check_same_thread": False, "timeout": 15}, **options)
         event.listen(self.engine, "connect", self._configure_sqlite)
         self.sessions = sessionmaker(self.engine, expire_on_commit=False)
+        self.master_key = resolve_master_key(self.db_file)
 
     @staticmethod
     def _configure_sqlite(connection, _record) -> None:
@@ -221,14 +328,126 @@ class FundDB:
         with self.engine.begin() as connection:
             connection.exec_driver_sql("PRAGMA journal_mode=WAL")
         FundBase.metadata.create_all(self.engine)
+        self._migrate_legacy_schema(now=now)
         if seed:
             self.seed_defaults(now=now)
+
+    def _migrate_legacy_schema(self, *, now: datetime | None = None) -> None:
+        """Losslessly upgrade v1 single-user `fund_radar.db` to multi-user + custom rules.
+
+        SQLite ignores `PRAGMA foreign_keys=OFF` inside an open transaction, so table swaps
+        must toggle foreign_keys in AUTOCOMMIT mode before BEGIN IMMEDIATE to prevent
+        ON DELETE CASCADE from touching child `fund_items` / `fund_transactions`.
+        """
+        clock = (now or datetime.now(SHANGHAI)).astimezone(SHANGHAI).isoformat(timespec="seconds")
+        with self.engine.connect() as probe_conn:
+            pool_cols = {row[1] for row in probe_conn.exec_driver_sql("PRAGMA table_info(fund_pools)").fetchall()}
+            report_cols = {row[1] for row in probe_conn.exec_driver_sql("PRAGMA table_info(fund_reports)").fetchall()}
+            delivery_cols = {row[1] for row in probe_conn.exec_driver_sql("PRAGMA table_info(fund_deliveries)").fetchall()}
+        needs_pool_rebuild = "user_id" not in pool_cols or "rules_json" not in pool_cols
+        needs_report_col = "user_id" not in report_cols
+        needs_delivery_col = "user_id" not in delivery_cols
+
+        if not (needs_pool_rebuild or needs_report_col or needs_delivery_col):
+            return
+
+        with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            try:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+                try:
+                    owner_row = conn.exec_driver_sql("SELECT id FROM fund_users WHERE id=1").fetchone()
+                    if owner_row is None:
+                        legacy_cfg = conn.exec_driver_sql(
+                            "SELECT notifications_enabled, report_time, daily_limit, discipline_notice FROM fund_settings WHERE id=1"
+                        ).fetchone()
+                        notif_en = legacy_cfg[0] if legacy_cfg else 1
+                        rep_time = legacy_cfg[1] if legacy_cfg else "14:35"
+                        day_lim = legacy_cfg[2] if legacy_cfg else 5
+                        notice = legacy_cfg[3] if legacy_cfg else DEFAULT_DISCIPLINE_NOTICE
+                        env_sendkey = os.getenv("FUND_SERVERCHAN_SENDKEY", "").strip()
+                        enc_sendkey = encrypt_secret(env_sendkey, self.master_key) if env_sendkey else ""
+                        conn.exec_driver_sql(
+                            """INSERT INTO fund_users
+                               (id, phone, nickname, password_hash, is_owner, sendkey_encrypted,
+                                notifications_enabled, report_time, daily_limit, discipline_notice, created_at, updated_at)
+                               VALUES (1, 'owner', '默认主账号', '', 1, ?, ?, ?, ?, ?, ?, ?)""",
+                            (enc_sendkey, notif_en, rep_time, day_lim, notice, clock, clock),
+                        )
+
+                    if needs_pool_rebuild:
+                        conn.exec_driver_sql(
+                            """CREATE TABLE fund_pools_v2 (
+                                id INTEGER PRIMARY KEY,
+                                user_id INTEGER NOT NULL DEFAULT 1 REFERENCES fund_users(id) ON DELETE CASCADE,
+                                slug VARCHAR(64) NOT NULL,
+                                name VARCHAR(80) NOT NULL,
+                                total_budget FLOAT NOT NULL,
+                                total_layers INTEGER NOT NULL DEFAULT 10,
+                                max_buy_layers FLOAT NOT NULL DEFAULT 8.0,
+                                safe_min_layers FLOAT NOT NULL DEFAULT 2.0,
+                                safe_max_layers FLOAT NOT NULL DEFAULT 3.0,
+                                daily_target_layers FLOAT NOT NULL DEFAULT 5.0,
+                                profit_take_ratio FLOAT NOT NULL DEFAULT 0.25,
+                                profit_warn_ratio FLOAT NOT NULL DEFAULT 0.225,
+                                base_layers FLOAT NOT NULL DEFAULT 1.0,
+                                rules_json JSON,
+                                notes TEXT NOT NULL DEFAULT '',
+                                sort_order INTEGER NOT NULL DEFAULT 0,
+                                enabled BOOLEAN NOT NULL DEFAULT 1,
+                                created_at VARCHAR(40) NOT NULL,
+                                updated_at VARCHAR(40) NOT NULL,
+                                CONSTRAINT uq_fund_pools_user_slug UNIQUE (user_id, slug)
+                            )"""
+                        )
+                        default_rules_str = json.dumps(DEFAULT_77_RULES, ensure_ascii=False)
+                        conn.exec_driver_sql(
+                            """INSERT INTO fund_pools_v2
+                               (id, user_id, slug, name, total_budget, total_layers, max_buy_layers,
+                                safe_min_layers, safe_max_layers, daily_target_layers, profit_take_ratio,
+                                profit_warn_ratio, base_layers, rules_json, notes, sort_order, enabled,
+                                created_at, updated_at)
+                               SELECT id, 1, slug, name, total_budget, total_layers, max_buy_layers,
+                                      safe_min_layers, safe_max_layers, daily_target_layers, profit_take_ratio,
+                                      profit_warn_ratio, base_layers, ?, notes, sort_order, enabled,
+                                      created_at, updated_at
+                               FROM fund_pools""",
+                            (default_rules_str,),
+                        )
+                        conn.exec_driver_sql("DROP TABLE fund_pools")
+                        conn.exec_driver_sql("ALTER TABLE fund_pools_v2 RENAME TO fund_pools")
+                        conn.exec_driver_sql("CREATE INDEX ix_fund_pools_user_id ON fund_pools (user_id)")
+
+                    if needs_report_col:
+                        conn.exec_driver_sql(
+                            "ALTER TABLE fund_reports ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1 REFERENCES fund_users(id) ON DELETE CASCADE"
+                        )
+                        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_fund_reports_user_id ON fund_reports (user_id)")
+
+                    if needs_delivery_col:
+                        conn.exec_driver_sql(
+                            "ALTER TABLE fund_deliveries ADD COLUMN user_id INTEGER NOT NULL DEFAULT 1 REFERENCES fund_users(id) ON DELETE CASCADE"
+                        )
+                        conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_fund_deliveries_user_id ON fund_deliveries (user_id)")
+
+                    conn.exec_driver_sql("COMMIT")
+                except BaseException:
+                    conn.exec_driver_sql("ROLLBACK")
+                    raise
+            finally:
+                conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+
+            fk_issues = conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+            if fk_issues:
+                raise RuntimeError(f"Foreign key violation after fund_pools migration: {fk_issues}")
 
     def seed_defaults(self, *, now: datetime | None = None) -> None:
         clock = (now or datetime.now(SHANGHAI)).astimezone(SHANGHAI)
         today = clock.date()
         base_confirm = (today - timedelta(days=14)).isoformat()
         recent_day = today.isoformat()
+        stamp = clock.isoformat(timespec="seconds")
+
         with self.sessions.begin() as session:
             if session.get(FundSetting, 1) is None:
                 session.add(
@@ -238,14 +457,38 @@ class FundDB:
                         report_time="14:35",
                         daily_limit=5,
                         discipline_notice=DEFAULT_DISCIPLINE_NOTICE,
-                        updated_at=clock.isoformat(timespec="seconds"),
+                        updated_at=stamp,
                     )
                 )
-            existing_pool = session.scalar(select(FundPool.id).limit(1))
+
+            owner = session.scalar(select(FundUser).where(FundUser.is_owner.is_(True)).order_by(FundUser.id).limit(1))
+            if owner is None:
+                owner = session.scalar(select(FundUser).order_by(FundUser.id).limit(1))
+            if owner is None:
+                env_sendkey = os.getenv("FUND_SERVERCHAN_SENDKEY", "").strip()
+                owner = FundUser(
+                    id=1,
+                    phone="owner",
+                    nickname="主账号",
+                    password_hash="",
+                    is_owner=True,
+                    sendkey_encrypted=encrypt_secret(env_sendkey, self.master_key) if env_sendkey else "",
+                    notifications_enabled=True,
+                    report_time="14:35",
+                    daily_limit=5,
+                    discipline_notice=DEFAULT_DISCIPLINE_NOTICE,
+                    created_at=stamp,
+                    updated_at=stamp,
+                )
+                session.add(owner)
+                session.flush()
+
+            existing_pool = session.scalar(select(FundPool.id).where(FundPool.user_id == owner.id).limit(1))
             if existing_pool is not None:
                 return
 
             robot = FundPool(
+                user_id=owner.id,
                 slug="robot",
                 name="机器人方向",
                 total_budget=4000.0,
@@ -257,10 +500,12 @@ class FundDB:
                 profit_take_ratio=0.25,
                 profit_warn_ratio=0.225,
                 base_layers=1.0,
+                rules_json=DEFAULT_77_RULES,
                 notes="华夏底仓 + 易方达 C 类补仓合并算池：1 层 = 400 元，8 层上限 = 3200 元，25% 保收益线 = 1000 元",
                 sort_order=1,
             )
             hstech = FundPool(
+                user_id=owner.id,
                 slug="hstech",
                 name="恒生科技方向",
                 total_budget=2000.0,
@@ -272,10 +517,12 @@ class FundDB:
                 profit_take_ratio=0.25,
                 profit_warn_ratio=0.225,
                 base_layers=1.0,
+                rules_json=DEFAULT_77_RULES,
                 notes="1 层 = 200 元，25% 保收益线 = 500 元；现有约 50 元 A 类满 30 天清掉，后续大跌改买 C 类",
                 sort_order=2,
             )
             software = FundPool(
+                user_id=owner.id,
                 slug="software",
                 name="软件服务方向",
                 total_budget=2000.0,
@@ -287,6 +534,7 @@ class FundDB:
                 profit_take_ratio=0.25,
                 profit_warn_ratio=0.225,
                 base_layers=1.0,
+                rules_json=DEFAULT_77_RULES,
                 notes="1 层 = 200 元，25% 保收益线 = 500 元",
                 sort_order=3,
             )

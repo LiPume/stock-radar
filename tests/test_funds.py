@@ -525,6 +525,197 @@ class FundApiIsolationTest(unittest.TestCase):
             self.assertEqual(client.post("/api/v1/auth/logout", headers=me_headers).status_code, 200)
             self.assertEqual(client.get("/api/v1/funds/dashboard", headers=me_headers).status_code, 401)
 
+    def test_custom_declarative_rules_and_crypto(self):
+        from backend.app.funds.crypto import decrypt_secret, encrypt_secret, mask_secret
+
+        key = b"k" * 32
+        secret = "SCTdemo1234567890"
+        enc = encrypt_secret(secret, key)
+        self.assertTrue(enc.startswith("enc:v1:"))
+        self.assertNotIn(secret, enc)
+        self.assertEqual(decrypt_secret(enc, key), secret)
+        self.assertEqual(decrypt_secret(enc[:-2] + "AA", key), "")
+        self.assertEqual(mask_secret(secret), "SCTd***7890")
+
+        custom_rules = {
+            "preset": "custom",
+            "only_sell_eligible": False,
+            "safe_guard_enabled": False,
+            "profit_take_enabled": False,
+            "mild_dip_layers": 0.0,
+            "buy_tiers": [{"drop_gte": 2.0, "add_min": 0.5, "add_max": 0.5}],
+            "sell_tiers": [{"rise_gte": 3.0, "mode": "FRACTION", "value": 0.2, "label": "自定义减 20%"}],
+        }
+        pool = PoolConfig(id=9, slug="custom", name="自定义池", total_budget=2000.0, rules=custom_rules)
+        item = _make_item(1, 9, "自定义基金", "510300.SH", 1000.0, cumulative_profit=900.0)
+        tx_new = [_make_tx(1, 1, "BUY", "2026-12-23", "2026-12-24", 1000.0)]
+
+        # profit_take_enabled=False so 900 profit does NOT force 25% clear; -2.2% hits custom -2% tier (+0.5 layer = 100)
+        res_buy = evaluate_pool(pool, [(item, tx_new)], {"510300.SH": _quote("510300.SH", 4.0, -2.2)}, date(2026, 12, 24))
+        self.assertEqual(res_buy["decision"]["action"], "BUY_DIP")
+        self.assertEqual(res_buy["decision"]["suggested_max_amount"], 100.0)
+
+        # +3.5% hits custom 20% fraction even with locked lot because only_sell_eligible=False
+        res_sell = evaluate_pool(pool, [(item, tx_new)], {"510300.SH": _quote("510300.SH", 4.2, 3.5)}, date(2026, 12, 24))
+        self.assertEqual(res_sell["decision"]["action"], "SELL_RALLY")
+        self.assertEqual(res_sell["decision"]["suggested_min_amount"], 200.0)
+
+    def test_lossless_v1_migration_to_owner_account(self):
+        import sqlite3
+
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        db_file = Path(folder.name) / "legacy_fund.db"
+        # Build exact v1 schema (no fund_users, no user_id, no rules_json)
+        conn = sqlite3.connect(db_file)
+        conn.executescript(
+            """
+            CREATE TABLE fund_pools (
+                id INTEGER PRIMARY KEY, slug VARCHAR(64) UNIQUE, name VARCHAR(80),
+                total_budget FLOAT, total_layers INTEGER, max_buy_layers FLOAT,
+                safe_min_layers FLOAT, safe_max_layers FLOAT, daily_target_layers FLOAT,
+                profit_take_ratio FLOAT, profit_warn_ratio FLOAT, base_layers FLOAT,
+                notes TEXT, sort_order INTEGER, enabled BOOLEAN, created_at VARCHAR(40), updated_at VARCHAR(40)
+            );
+            CREATE TABLE fund_items (
+                id INTEGER PRIMARY KEY, pool_id INTEGER REFERENCES fund_pools(id) ON DELETE CASCADE,
+                name VARCHAR(120), fund_code VARCHAR(32), share_class VARCHAR(16),
+                proxy_etf_code VARCHAR(24), proxy_etf_name VARCHAR(120), default_hold_days INTEGER,
+                current_value FLOAT, cumulative_profit FLOAT, notes TEXT, sort_order INTEGER,
+                enabled BOOLEAN, synced_at VARCHAR(40), created_at VARCHAR(40), updated_at VARCHAR(40)
+            );
+            CREATE TABLE fund_transactions (
+                id INTEGER PRIMARY KEY, fund_item_id INTEGER REFERENCES fund_items(id) ON DELETE CASCADE,
+                direction VARCHAR(8), trade_date VARCHAR(16), before_cutoff BOOLEAN,
+                confirm_date VARCHAR(16), amount FLOAT, remaining_amount FLOAT,
+                min_hold_days INTEGER, note TEXT, created_at VARCHAR(40)
+            );
+            CREATE TABLE fund_quotes (
+                etf_code VARCHAR(24) PRIMARY KEY, name VARCHAR(120), price FLOAT, prev_close FLOAT,
+                open_price FLOAT, high_price FLOAT, low_price FLOAT, change_pct FLOAT,
+                quote_time VARCHAR(40), provider VARCHAR(32), fetched_at VARCHAR(40), error TEXT
+            );
+            CREATE TABLE fund_reports (
+                id INTEGER PRIMARY KEY, trade_date VARCHAR(16), trigger_type VARCHAR(24),
+                slot_key VARCHAR(64) UNIQUE, evaluated_at VARCHAR(40), title VARCHAR(200),
+                body TEXT, payload JSON, has_action BOOLEAN
+            );
+            CREATE TABLE fund_deliveries (
+                id INTEGER PRIMARY KEY, report_id INTEGER, trade_date VARCHAR(16),
+                trigger_type VARCHAR(24), title VARCHAR(200), body TEXT, status VARCHAR(24),
+                response_code VARCHAR(32), reason TEXT, attempts INTEGER, created_at VARCHAR(40)
+            );
+            CREATE TABLE fund_settings (
+                id INTEGER PRIMARY KEY, notifications_enabled BOOLEAN, report_time VARCHAR(8),
+                daily_limit INTEGER, discipline_notice TEXT, updated_at VARCHAR(40)
+            );
+            INSERT INTO fund_settings VALUES (1, 1, '14:35', 5, 'legacy notice', '2026-12-24T14:00:00+08:00');
+            INSERT INTO fund_pools VALUES (1, 'robot', '机器人方向', 4000, 10, 8, 2, 3, 5, 0.25, 0.225, 1, '', 1, 1, '2026-12-24', '2026-12-24');
+            INSERT INTO fund_items VALUES (1, 1, '华夏机器人', '018344', 'C', '562500.SH', '机器人ETF', 7, 850, 12, '', 1, 1, NULL, '2026-12-24', '2026-12-24');
+            INSERT INTO fund_transactions VALUES (1, 1, 'BUY', '2026-12-10', 1, '2026-12-11', 850, 850, 7, '实盘保留', '2026-12-10');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        svc = FundService(FundDB(f"sqlite:///{db_file}"), scheduler_enabled=False)
+        svc.start()
+        try:
+            svc.configure_owner_account("13800138000", "owner-secret")
+            login = svc.login_user(phone="13800138000", password="owner-secret")
+            uid = svc.resolve_session_user(login["access_token"])
+            self.assertEqual(uid, 1)
+            dash = svc.dashboard(user_id=uid)
+            self.assertEqual(len(dash["pools"]), 1)
+            self.assertEqual(len(dash["pools"][0]["items"]), 1)
+            self.assertEqual(dash["pools"][0]["items"][0]["current_value"], 850.0)
+            self.assertEqual(len(dash["pools"][0]["items"][0]["transactions"]), 1)
+            self.assertEqual(dash["pools"][0]["items"][0]["transactions"][0]["note"], "实盘保留")
+            self.assertEqual(dash["settings"]["discipline_notice"], "legacy notice")
+        finally:
+            svc.stop()
+
+    def test_multi_user_isolation_persistent_sessions_and_shared_quotes(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        stock_db = Path(folder.name) / "stock.db"
+        fund_db = Path(folder.name) / "fund.db"
+        fetch_calls: list[list[str]] = []
+
+        def counting_fetch(codes, _now):
+            fetch_calls.append(sorted(codes))
+            return {c: _quote(c, 1.0, -4.5, f"ETF-{c}") for c in codes}
+
+        def make_service():
+            return FundService(
+                FundDB(f"sqlite:///{fund_db}"),
+                quote_fetcher=counting_fetch,
+                sender=lambda t, b: ("SENT", "0", None),
+                clock=lambda: datetime(2026, 12, 24, 14, 35, tzinfo=SHANGHAI),
+                scheduler_enabled=False,
+            )
+
+        app1 = create_app(f"sqlite:///{stock_db}", self.hash, IdleScanner, fund_service_factory=make_service)
+        with TestClient(app1) as c1:
+            # Register User A and User B
+            reg_a = c1.post(
+                "/api/v1/funds/auth/register",
+                json={"phone": "13900001111", "password": "pass-a", "nickname": "用户A", "template": "77"},
+            )
+            self.assertEqual(reg_a.status_code, 201)
+            tok_a = reg_a.json()["data"]["access_token"]
+            hdr_a = {"Authorization": f"Bearer {tok_a}"}
+
+            reg_b = c1.post(
+                "/api/v1/funds/auth/register",
+                json={"phone": "13900002222", "password": "pass-b", "nickname": "用户B", "template": "grid"},
+            )
+            self.assertEqual(reg_b.status_code, 201)
+            tok_b = reg_b.json()["data"]["access_token"]
+            hdr_b = {"Authorization": f"Bearer {tok_b}"}
+
+            # Duplicate phone rejected
+            self.assertEqual(
+                c1.post("/api/v1/funds/auth/register", json={"phone": "13900001111", "password": "pass-a"}).status_code,
+                409,
+            )
+
+            # Both add same ETF 562500.SH under their own pool
+            pool_a_id = c1.get("/api/v1/funds/dashboard", headers=hdr_a).json()["data"]["pools"][0]["pool"]["id"]
+            pool_b_id = c1.get("/api/v1/funds/dashboard", headers=hdr_b).json()["data"]["pools"][0]["pool"]["id"]
+            c1.post("/api/v1/funds/items", headers=hdr_a, json={"pool_id": pool_a_id, "name": "A基金", "proxy_etf_code": "562500.SH"})
+            c1.post("/api/v1/funds/items", headers=hdr_b, json={"pool_id": pool_b_id, "name": "B基金", "proxy_etf_code": "562500.SH"})
+
+            # Strict tenant isolation: User B cannot touch User A's pool or Dad's stocks
+            self.assertEqual(c1.patch(f"/api/v1/funds/pools/{pool_a_id}", headers=hdr_b, json={"name": "hack"}).status_code, 404)
+            self.assertEqual(c1.get("/api/v1/holdings", headers=hdr_b).status_code, 403)
+
+            # Encrypted per-user SendKey stored ciphertext only
+            sk_res = c1.put("/api/v1/funds/sendkey", headers=hdr_a, json={"sendkey": "SCTuserAsecret999"})
+            self.assertEqual(sk_res.status_code, 200)
+            self.assertTrue(sk_res.json()["data"]["sendkey_configured"])
+            self.assertNotIn("SCTuserAsecret999", sk_res.text)
+
+            # Scheduled tick shares ONE ETF fetch across all due users!
+            fetch_calls.clear()
+            app1.state.fund_service.scheduled_tick()
+            self.assertEqual(len(fetch_calls), 1)
+            self.assertIn("562500.SH", fetch_calls[0])
+
+            # Export JSON contains no secrets, and User B can permanently delete account
+            exp = c1.get("/api/v1/funds/account/export", headers=hdr_a)
+            self.assertEqual(exp.status_code, 200)
+            self.assertNotIn("SCTuserAsecret999", exp.text)
+            self.assertEqual(c1.post("/api/v1/funds/account/delete", headers=hdr_b, json={"password": "pass-b"}).status_code, 200)
+            self.assertEqual(c1.get("/api/v1/funds/auth/me", headers=hdr_b).status_code, 401)
+
+        # Persistent session survives complete backend restart!
+        app2 = create_app(f"sqlite:///{stock_db}", self.hash, IdleScanner, fund_service_factory=make_service)
+        with TestClient(app2) as c2:
+            me = c2.get("/api/v1/funds/auth/me", headers=hdr_a)
+            self.assertEqual(me.status_code, 200)
+            self.assertEqual(me.json()["data"]["user"]["nickname"], "用户A")
+
 
 if __name__ == "__main__":
     unittest.main()

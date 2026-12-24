@@ -24,6 +24,7 @@ import {
   type Health,
   type Settings,
 } from './api'
+import { clearFundSession, fundApi, loadFundSession, saveFundSession, type FundUserProfile } from './fundApi'
 interface DetailTransition {
   id: number
   symbol: string
@@ -39,6 +40,7 @@ const StockChart = defineAsyncComponent(() => import('./StockChart.vue'))
 const FundDashboard = defineAsyncComponent(() => import('./FundDashboard.vue'))
 const signed = ref(false),
   role = ref<'stock' | 'fund'>('stock'),
+  fundUser = ref<FundUserProfile | null>(null),
   stockSynced = ref(false),
   sessionMessage = ref(''),
   error = ref(''),
@@ -115,15 +117,17 @@ function routeChange() {
   note.value = ''
   window.scrollTo(0, 0)
 }
-function logout(message = '') {
+function logout(message = '', clearCache = true) {
   signed.value = false
   role.value = 'stock'
+  fundUser.value = null
   stockSynced.value = false
   epoch++
   syncVersion++
   detailVersion++
   pollingId++
   setToken('')
+  if (clearCache) clearFundSession()
   holdings.value = []
   signals.value = []
   health.value = null
@@ -176,9 +180,10 @@ async function sync() {
     if (version === syncVersion) loading.value = false
   }
 }
-async function enter(nextRole: 'stock' | 'fund' = 'stock') {
+async function enter(nextRole: 'stock' | 'fund' = 'stock', user?: FundUserProfile) {
   signed.value = true
   role.value = nextRole
+  fundUser.value = user ?? null
   sessionMessage.value = ''
   if (nextRole === 'fund') {
     go('/fund')
@@ -323,7 +328,11 @@ function fmtEvidence(e: Record<string, unknown>) {
     .join(' · ')
 }
 function signOut() {
-  void api('/auth/logout', 'POST').catch(() => {})
+  if (role.value === 'fund') {
+    void fundApi.logout().catch(() => {})
+  } else {
+    void api('/auth/logout', 'POST').catch(() => {})
+  }
   logout()
   go('/')
   nextTick(() => document.getElementById('pwd')?.focus())
@@ -333,9 +342,24 @@ onMounted(() => {
   window.addEventListener('session-expired', expired)
   window.addEventListener('online', network)
   window.addEventListener('offline', network)
+  const cached = loadFundSession()
+  if (cached) {
+    setToken(cached.token)
+    signed.value = true
+    role.value = 'fund'
+    fundUser.value = cached.user ?? null
+    if (route.value !== '/fund') go('/fund')
+    void fundApi
+      .me()
+      .then((res) => {
+        fundUser.value = res.user
+        saveFundSession(cached.token, res.user)
+      })
+      .catch(() => {})
+  }
 })
 onBeforeUnmount(() => {
-  logout()
+  logout('', false)
   window.removeEventListener('hashchange', routeChange)
   window.removeEventListener('session-expired', expired)
   window.removeEventListener('online', network)
@@ -377,7 +401,7 @@ onBeforeUnmount(() => {
       <button class="linkBtn" :disabled="applyingUpdate" @click="dismissUpdate">稍后</button>
     </section>
     <login-panel v-if="!signed" :message="sessionMessage" @logged-in="enter" />
-    <fund-dashboard v-else-if="role === 'fund'" :isolated="true" />
+    <fund-dashboard v-else-if="role === 'fund'" :isolated="true" @account-deleted="signOut" />
     <template v-else>
       <div v-if="error" class="error strip" role="alert">
         {{ error }} <button class="linkBtn" @click="sync">刷新页面数据</button>

@@ -1,4 +1,4 @@
-"""Authenticated FastAPI sub-router for the isolated personal fund discipline module."""
+"""Multi-user authenticated & public auth FastAPI routers for the isolated fund module."""
 from __future__ import annotations
 
 from typing import Literal
@@ -6,9 +6,37 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .db import RULE_PRESETS
+from .service import FundAuthError
+
 
 class FundPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class FundRegisterInput(FundPayload):
+    phone: str = Field(pattern=r"^1[3-9]\d{9}$")
+    password: str = Field(min_length=4, max_length=128)
+    nickname: str = Field(default="", max_length=64)
+    template: Literal["77", "grid", "conservative", "blank"] = "77"
+
+
+class FundLoginInput(FundPayload):
+    phone: str = Field(pattern=r"^1[3-9]\d{9}$")
+    password: str = Field(min_length=1, max_length=128)
+
+
+class FundChangePasswordInput(FundPayload):
+    old_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=4, max_length=128)
+
+
+class FundDeleteAccountInput(FundPayload):
+    password: str = Field(min_length=1, max_length=128)
+
+
+class FundSendkeyInput(FundPayload):
+    sendkey: str = Field(default="", max_length=128)
 
 
 class PoolCreate(FundPayload):
@@ -23,6 +51,7 @@ class PoolCreate(FundPayload):
     profit_take_ratio: float = Field(default=0.25, gt=0, le=10)
     profit_warn_ratio: float = Field(default=0.225, gt=0, le=10)
     base_layers: float = Field(default=1.0, ge=0, le=100)
+    rules: dict | None = None
     notes: str = Field(default="", max_length=500)
     enabled: bool = True
 
@@ -38,6 +67,7 @@ class PoolPatch(FundPayload):
     profit_take_ratio: float | None = Field(default=None, gt=0, le=10)
     profit_warn_ratio: float | None = Field(default=None, gt=0, le=10)
     base_layers: float | None = Field(default=None, ge=0, le=100)
+    rules: dict | None = None
     notes: str | None = Field(default=None, max_length=500)
     enabled: bool | None = None
 
@@ -101,6 +131,7 @@ class FundSettingsInput(FundPayload):
     report_time: str = Field(default="14:35", pattern=r"^[0-2][0-9]:[0-5][0-9]$")
     daily_limit: int = Field(default=5, ge=1, le=100)
     discipline_notice: str = Field(min_length=1, max_length=10000)
+    nickname: str | None = Field(default=None, max_length=64)
 
     @field_validator("report_time")
     @classmethod
@@ -110,116 +141,275 @@ class FundSettingsInput(FundPayload):
         return value
 
 
-def create_fund_router(require_token, envelope) -> APIRouter:
-    router = APIRouter(prefix="/api/v1/funds", dependencies=[Depends(require_token)])
+def create_fund_router(require_fund_user, envelope) -> APIRouter:
+    root = APIRouter(prefix="/api/v1/funds")
 
     def svc(request: Request):
         return request.app.state.fund_service
 
-    @router.get("/dashboard")
-    def dashboard(request: Request):
-        return envelope(request, svc(request).dashboard())
+    # --- Public auth routes (phone + password registration / login) ---
 
-    @router.post("/refresh")
-    def refresh_quotes(request: Request):
-        return envelope(request, svc(request).refresh_quotes())
+    @root.post("/auth/register", status_code=201)
+    def register(request: Request, payload: FundRegisterInput):
+        client = request.client.host if request.client else "local"
+        try:
+            session_info = svc(request).register_user(
+                phone=payload.phone,
+                password=payload.password,
+                nickname=payload.nickname,
+                template=payload.template,
+                client=client,
+            )
+        except FundAuthError as ex:
+            raise HTTPException(ex.status, str(ex)) from None
+        return envelope(request, session_info)
 
-    @router.post("/report/send")
-    def send_report(request: Request):
-        result = svc(request).run_check(trigger_type="manual", notify=True, force_notify=True)
+    @root.post("/auth/login")
+    def login(request: Request, payload: FundLoginInput):
+        client = request.client.host if request.client else "local"
+        try:
+            session_info = svc(request).login_user(
+                phone=payload.phone,
+                password=payload.password,
+                client=client,
+            )
+        except FundAuthError as ex:
+            raise HTTPException(ex.status, str(ex)) from None
+        return envelope(request, session_info)
+
+    # --- Authenticated tenant-scoped routes ---
+    authed = APIRouter(dependencies=[Depends(require_fund_user)])
+
+    @authed.get("/auth/me")
+    def me(request: Request, user_id: int = Depends(require_fund_user)):
+        profile = svc(request).get_user_profile(user_id)
+        if profile is None:
+            raise HTTPException(401, "请重新登录")
+        return envelope(request, {"role": "fund", "user": profile})
+
+    @authed.post("/auth/logout")
+    def logout(request: Request, _user_id: int = Depends(require_fund_user)):
+        _, _, token = request.headers.get("authorization", "").partition(" ")
+        svc(request).revoke_session(token)
+        request.app.state.auth.revoke(token)
+        return envelope(request, {"logged_out": True})
+
+    @authed.post("/auth/change-password")
+    def change_password(
+        request: Request,
+        payload: FundChangePasswordInput,
+        user_id: int = Depends(require_fund_user),
+    ):
+        _, _, token = request.headers.get("authorization", "").partition(" ")
+        try:
+            svc(request).change_password(user_id, payload.old_password, payload.new_password, token)
+        except FundAuthError as ex:
+            raise HTTPException(ex.status, str(ex)) from None
+        return envelope(request, {"updated": True})
+
+    @authed.put("/sendkey")
+    def update_sendkey(
+        request: Request,
+        payload: FundSendkeyInput,
+        user_id: int = Depends(require_fund_user),
+    ):
+        try:
+            profile = svc(request).update_user_sendkey(user_id, payload.sendkey)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if profile is None:
+            raise HTTPException(404, "账号不存在")
+        return envelope(request, profile)
+
+    @authed.get("/presets")
+    def presets(request: Request):
+        return envelope(request, RULE_PRESETS)
+
+    @authed.get("/account/export")
+    def export_data(request: Request, user_id: int = Depends(require_fund_user)):
+        bundle = svc(request).export_user_data(user_id)
+        if bundle is None:
+            raise HTTPException(404, "账号不存在")
+        return envelope(request, bundle)
+
+    @authed.post("/account/delete")
+    def delete_account(
+        request: Request,
+        payload: FundDeleteAccountInput,
+        user_id: int = Depends(require_fund_user),
+    ):
+        try:
+            svc(request).delete_user_account(user_id, payload.password)
+        except FundAuthError as ex:
+            raise HTTPException(ex.status, str(ex)) from None
+        return envelope(request, {"deleted": True})
+
+    @authed.get("/dashboard")
+    def dashboard(request: Request, user_id: int = Depends(require_fund_user)):
+        return envelope(request, svc(request).dashboard(user_id=user_id))
+
+    @authed.post("/refresh")
+    def refresh_quotes(request: Request, user_id: int = Depends(require_fund_user)):
+        return envelope(request, svc(request).refresh_quotes(user_id=user_id, force=True))
+
+    @authed.post("/report/send")
+    def send_report(request: Request, user_id: int = Depends(require_fund_user)):
+        result = svc(request).run_check(user_id=user_id, trigger_type="manual", notify=True, force_notify=True)
         return envelope(request, result)
 
-    @router.post("/notifications/test")
-    def test_notification(request: Request):
-        delivery = svc(request).send_test_notification()
+    @authed.post("/notifications/test")
+    def test_notification(request: Request, user_id: int = Depends(require_fund_user)):
+        delivery = svc(request).send_test_notification(user_id=user_id)
         return envelope(request, delivery)
 
-    @router.get("/history")
-    def history(request: Request, limit: int = Query(default=30, ge=1, le=100)):
-        return envelope(request, svc(request).history(limit=limit))
+    @authed.get("/history")
+    def history(
+        request: Request,
+        limit: int = Query(default=30, ge=1, le=100),
+        user_id: int = Depends(require_fund_user),
+    ):
+        return envelope(request, svc(request).history(user_id=user_id, limit=limit))
 
-    @router.post("/pools", status_code=201)
-    def create_pool(request: Request, payload: PoolCreate):
-        return envelope(request, svc(request).create_pool(payload.model_dump()))
+    @authed.post("/pools", status_code=201)
+    def create_pool(
+        request: Request,
+        payload: PoolCreate,
+        user_id: int = Depends(require_fund_user),
+    ):
+        try:
+            row = svc(request).create_pool(payload.model_dump(), user_id=user_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return envelope(request, row)
 
-    @router.patch("/pools/{pool_id}")
-    def patch_pool(request: Request, pool_id: int, payload: PoolPatch):
-        row = svc(request).update_pool(pool_id, payload.model_dump(exclude_none=True))
+    @authed.patch("/pools/{pool_id}")
+    def patch_pool(
+        request: Request,
+        pool_id: int,
+        payload: PoolPatch,
+        user_id: int = Depends(require_fund_user),
+    ):
+        try:
+            row = svc(request).update_pool(pool_id, payload.model_dump(exclude_none=True), user_id=user_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
         if row is None:
             raise HTTPException(404, "未找到该方向池")
         return envelope(request, row)
 
-    @router.delete("/pools/{pool_id}")
-    def delete_pool(request: Request, pool_id: int):
-        if not svc(request).delete_pool(pool_id):
+    @authed.delete("/pools/{pool_id}")
+    def delete_pool(
+        request: Request,
+        pool_id: int,
+        user_id: int = Depends(require_fund_user),
+    ):
+        if not svc(request).delete_pool(pool_id, user_id=user_id):
             raise HTTPException(404, "未找到该方向池")
         return envelope(request, {"id": pool_id})
 
-    @router.post("/items", status_code=201)
-    def create_item(request: Request, payload: FundItemCreate):
+    @authed.post("/items", status_code=201)
+    def create_item(
+        request: Request,
+        payload: FundItemCreate,
+        user_id: int = Depends(require_fund_user),
+    ):
         try:
-            row = svc(request).create_item(payload.model_dump())
+            row = svc(request).create_item(payload.model_dump(), user_id=user_id)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         if row is None:
             raise HTTPException(404, "所属方向池不存在")
         return envelope(request, row)
 
-    @router.patch("/items/{item_id}")
-    def patch_item(request: Request, item_id: int, payload: FundItemPatch):
+    @authed.patch("/items/{item_id}")
+    def patch_item(
+        request: Request,
+        item_id: int,
+        payload: FundItemPatch,
+        user_id: int = Depends(require_fund_user),
+    ):
         try:
-            row = svc(request).update_item(item_id, payload.model_dump(exclude_none=True))
+            row = svc(request).update_item(item_id, payload.model_dump(exclude_none=True), user_id=user_id)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         if row is None:
             raise HTTPException(404, "未找到该基金记录")
         return envelope(request, row)
 
-    @router.delete("/items/{item_id}")
-    def delete_item(request: Request, item_id: int):
-        if not svc(request).delete_item(item_id):
+    @authed.delete("/items/{item_id}")
+    def delete_item(
+        request: Request,
+        item_id: int,
+        user_id: int = Depends(require_fund_user),
+    ):
+        if not svc(request).delete_item(item_id, user_id=user_id):
             raise HTTPException(404, "未找到该基金记录")
         return envelope(request, {"id": item_id})
 
-    @router.post("/items/{item_id}/sync")
-    def sync_item(request: Request, item_id: int, payload: FundPositionSync):
-        row = svc(request).sync_item_position(item_id, payload.current_value, payload.cumulative_profit)
+    @authed.post("/items/{item_id}/sync")
+    def sync_item(
+        request: Request,
+        item_id: int,
+        payload: FundPositionSync,
+        user_id: int = Depends(require_fund_user),
+    ):
+        row = svc(request).sync_item_position(item_id, payload.current_value, payload.cumulative_profit, user_id=user_id)
         if row is None:
             raise HTTPException(404, "未找到该基金记录")
         return envelope(request, row)
 
-    @router.post("/items/{item_id}/transactions", status_code=201)
-    def add_transaction(request: Request, item_id: int, payload: TransactionCreate):
+    @authed.post("/items/{item_id}/transactions", status_code=201)
+    def add_transaction(
+        request: Request,
+        item_id: int,
+        payload: TransactionCreate,
+        user_id: int = Depends(require_fund_user),
+    ):
         try:
-            row = svc(request).add_transaction(item_id, payload.model_dump())
+            row = svc(request).add_transaction(item_id, payload.model_dump(), user_id=user_id)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         if row is None:
             raise HTTPException(404, "未找到该基金记录")
         return envelope(request, row)
 
-    @router.patch("/transactions/{tx_id}")
-    def patch_transaction(request: Request, tx_id: int, payload: TransactionPatch):
+    @authed.patch("/transactions/{tx_id}")
+    def patch_transaction(
+        request: Request,
+        tx_id: int,
+        payload: TransactionPatch,
+        user_id: int = Depends(require_fund_user),
+    ):
         try:
-            row = svc(request).update_transaction(tx_id, payload.model_dump(exclude_none=True))
+            row = svc(request).update_transaction(tx_id, payload.model_dump(exclude_none=True), user_id=user_id)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
         if row is None:
             raise HTTPException(404, "未找到该笔交易记录")
         return envelope(request, row)
 
-    @router.delete("/transactions/{tx_id}")
-    def delete_transaction(request: Request, tx_id: int, adjust_value: bool = Query(default=False)):
-        if not svc(request).delete_transaction(tx_id, adjust_value=adjust_value):
+    @authed.delete("/transactions/{tx_id}")
+    def delete_transaction(
+        request: Request,
+        tx_id: int,
+        adjust_value: bool = Query(default=False),
+        user_id: int = Depends(require_fund_user),
+    ):
+        if not svc(request).delete_transaction(tx_id, adjust_value=adjust_value, user_id=user_id):
             raise HTTPException(404, "未找到该笔交易记录")
         return envelope(request, {"id": tx_id})
 
-    @router.get("/settings")
-    def get_settings(request: Request):
-        return envelope(request, svc(request).get_settings())
+    @authed.get("/settings")
+    def get_settings(request: Request, user_id: int = Depends(require_fund_user)):
+        return envelope(request, svc(request).get_settings(user_id=user_id))
 
-    @router.put("/settings")
-    def update_settings(request: Request, payload: FundSettingsInput):
-        return envelope(request, svc(request).update_settings(payload.model_dump()))
+    @authed.put("/settings")
+    def update_settings(
+        request: Request,
+        payload: FundSettingsInput,
+        user_id: int = Depends(require_fund_user),
+    ):
+        return envelope(request, svc(request).update_settings(payload.model_dump(), user_id=user_id))
 
-    return router
+    root.include_router(authed)
+    return root

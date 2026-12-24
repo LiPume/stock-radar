@@ -1,6 +1,7 @@
-"""Independent Server酱 Turbo delivery for the personal fund discipline module.
+"""Independent per-user Server酱 Turbo delivery for the fund discipline module.
 
-Uses ONLY `FUND_SERVERCHAN_SENDKEY` so Dad's `SERVERCHAN_SENDKEY` and daily quota are untouched.
+Never reads Dad's `SERVERCHAN_SENDKEY`. Each user supplies their own encrypted SendKey
+(owner account falls back to `FUND_SERVERCHAN_SENDKEY` env if not stored in DB).
 """
 from __future__ import annotations
 
@@ -18,20 +19,24 @@ from urllib.request import Request, build_opener
 from sqlalchemy import func, select, text
 
 from scripts.market_probe import NoKeyRedirect, SHANGHAI
-from .db import FundDB, FundDelivery, FundSetting
+from .db import FundDB, FundDelivery, FundUser
 
 FUND_SITE = "https://lipume.github.io/stock-radar/#/fund"
+SENDKEY_RE = re.compile(r"^SCT[a-zA-Z0-9_-]{8,}$")
+
+
+def valid_sendkey(key: str | None) -> bool:
+    return bool(key and SENDKEY_RE.fullmatch(key.strip()))
 
 
 def fund_sendkey_configured() -> bool:
-    key = os.getenv("FUND_SERVERCHAN_SENDKEY", "").strip()
-    return bool(re.fullmatch(r"SCT[a-zA-Z0-9_-]+", key))
+    return valid_sendkey(os.getenv("FUND_SERVERCHAN_SENDKEY", "").strip())
 
 
-def send_fund_message(title: str, body: str) -> tuple[str, str, str | None]:
-    key = os.getenv("FUND_SERVERCHAN_SENDKEY", "").strip()
-    if not re.fullmatch(r"SCT[a-zA-Z0-9_-]+", key):
-        return "FAILED", "CONFIG", "请配置个人基金微信 SendKey（FUND_SERVERCHAN_SENDKEY）"
+def send_fund_message(title: str, body: str, *, sendkey: str | None = None) -> tuple[str, str, str | None]:
+    key = (sendkey if sendkey is not None else os.getenv("FUND_SERVERCHAN_SENDKEY", "")).strip()
+    if not valid_sendkey(key):
+        return "FAILED", "CONFIG", "请先配置个人方糖微信 SendKey"
     request = Request(
         f"https://sctapi.ftqq.com/{key}.send",
         data=json.dumps({"title": title, "desp": body}).encode("utf-8"),
@@ -57,19 +62,20 @@ def send_fund_message(title: str, body: str) -> tuple[str, str, str | None]:
     return "SENT", "0", None
 
 
-def fund_notification_quota(session, now: datetime) -> dict:
+def fund_notification_quota(session, now: datetime, *, user_id: int = 1) -> dict:
     day = now.astimezone(SHANGHAI).date()
     used = (
         session.scalar(
             select(func.sum(FundDelivery.attempts)).where(
+                FundDelivery.user_id == user_id,
                 FundDelivery.created_at >= day.isoformat(),
                 FundDelivery.created_at < (day + timedelta(days=1)).isoformat(),
             )
         )
         or 0
     )
-    cfg = session.get(FundSetting, 1)
-    limit = cfg.daily_limit if cfg else 5
+    user = session.get(FundUser, user_id)
+    limit = user.daily_limit if user else 5
     return {"used": int(used), "limit": int(limit), "remaining": max(0, int(limit) - int(used))}
 
 
@@ -82,13 +88,13 @@ def format_daily_report(evaluated_pools: list[dict], now: datetime) -> tuple[str
 
     if actions:
         names = "、".join(p["pool"]["name"] for p in actions)
-        title = f"🔔【77基金日报】{len(actions)}个方向触发纪律（{names}）"
+        title = f"🔔【基金纪律日报】{len(actions)}个方向触发操作（{names}）"
     elif errors:
-        title = "⚠️【77基金日报】部分 ETF 行情异常，请核对"
+        title = "⚠️【基金纪律日报】部分 ETF 行情异常，请核对"
     elif near_25:
-        title = "💛【77基金日报】接近 25% 保收益线，留意落袋"
+        title = "💛【基金纪律日报】接近保收益线，留意落袋"
     else:
-        title = "😴【77基金日报】今日无操作信号，安心睡觉"
+        title = "😴【基金纪律日报】今日无操作信号，安心睡觉"
 
     total_budget = sum(p["pool"]["total_budget"] for p in enabled)
     total_value = sum(p["metrics"]["current_value"] for p in enabled)
@@ -96,12 +102,15 @@ def format_daily_report(evaluated_pools: list[dict], now: datetime) -> tuple[str
     total_free = sum(p["metrics"]["eligible_sell_amount"] for p in enabled)
 
     lines = [
-        f"📊 **77 基金纪律日报** · {local:%Y-%m-%d %H:%M}（北京时间）",
+        f"📊 **基金纪律日报** · {local:%Y-%m-%d %H:%M}（北京时间）",
         f"总预算 `{total_budget:.0f}` 元 ｜ 当前持仓 `{total_value:.2f}` 元 ｜ 满期可卖 `{total_free:.2f}` 元 ｜ 预估累计收益 `{total_profit:+.2f}` 元",
     ]
 
     if actions:
-        lines.append("**今日重点信号**：" + "；".join(f"{p['pool']['name']}→{p['decision']['suggested_layers_text']}" for p in actions))
+        lines.append(
+            "**今日重点信号**："
+            + "；".join(f"{p['pool']['name']}→{p['decision']['suggested_layers_text']}" for p in actions)
+        )
     else:
         lines.append("**今日小结**：所有方向均未触发强操作纪律，安心睡觉（15:00 前无需操作）。")
 
@@ -137,7 +146,7 @@ def format_daily_report(evaluated_pools: list[dict], now: datetime) -> tuple[str
             f"仓位 `{m['current_value']:.2f}/{pool['total_budget']:.0f}` 元 ｜ 满期免手续费可卖 `{m['eligible_sell_amount']:.2f}` 元 ｜ 锁定期 `{m['locked_amount']:.2f}` 元"
         )
         lines.append(
-            f"累计收益 `{m['cumulative_profit']:+.2f}` 元（含今日估算 `{m['est_cumulative_profit']:+.2f}` 元 / 25% 线 `{m['profit_target']:.0f}` 元）"
+            f"累计收益 `{m['cumulative_profit']:+.2f}` 元（含今日估算 `{m['est_cumulative_profit']:+.2f}` 元 / 保收益线 `{m['profit_target']:.0f}` 元）"
         )
         for note in entry["extra_notes"]:
             lines.append(f"💡 提示：{note}")
@@ -150,23 +159,29 @@ def format_daily_report(evaluated_pools: list[dict], now: datetime) -> tuple[str
 def deliver_fund_message(
     db: FundDB,
     *,
+    user_id: int = 1,
     report_id: int | None,
     trigger_type: str,
     title: str,
     body: str,
     now: datetime,
+    sendkey: str | None = None,
     sender=send_fund_message,
     force: bool = False,
 ) -> dict:
-    """Persist delivery intent and send through `FUND_SERVERCHAN_SENDKEY`."""
+    """Persist per-user delivery intent and send through that user's SendKey only."""
     local = now.astimezone(SHANGHAI)
     today = local.date().isoformat()
+    effective_key = sendkey
+    if effective_key is None and user_id == 1:
+        effective_key = os.getenv("FUND_SERVERCHAN_SENDKEY", "").strip()
 
     with db.sessions.begin() as session:
         session.execute(text("BEGIN IMMEDIATE"))
-        cfg = session.get(FundSetting, 1)
-        quota = fund_notification_quota(session, local)
+        user = session.get(FundUser, user_id)
+        quota = fund_notification_quota(session, local, user_id=user_id)
         row = FundDelivery(
+            user_id=user_id,
             report_id=report_id,
             trade_date=today,
             trigger_type=trigger_type,
@@ -177,16 +192,16 @@ def deliver_fund_message(
             created_at=local.isoformat(timespec="seconds"),
         )
         session.add(row)
-        if not force and cfg and not cfg.notifications_enabled:
+        if not force and user and not user.notifications_enabled:
             row.reason = "基金微信通知开关已关闭"
             session.flush()
             return _delivery_dict(row)
-        if sender is send_fund_message and not fund_sendkey_configured():
-            row.reason = "未配置 FUND_SERVERCHAN_SENDKEY"
+        if sender is send_fund_message and not valid_sendkey(effective_key):
+            row.reason = "尚未绑定个人微信 SendKey（FUND_SERVERCHAN_SENDKEY）"
             session.flush()
             return _delivery_dict(row)
         if quota["remaining"] <= 0:
-            row.reason = f"基金通道今日推送额度已达上限（{quota['limit']} 条）"
+            row.reason = f"今日推送额度已达上限（{quota['limit']} 条）"
             session.flush()
             return _delivery_dict(row)
         row.status = "SENDING"
@@ -198,7 +213,10 @@ def deliver_fund_message(
         if attempt:
             sleep(1)
         try:
-            status, code, reason = sender(title, body)
+            if sender is send_fund_message:
+                status, code, reason = sender(title, body, sendkey=effective_key)
+            else:
+                status, code, reason = sender(title, body)
         except Exception:
             status, code, reason = "UNKNOWN", "NO_RECEIPT", "发送中断，投递回执待核对"
         with db.sessions.begin() as session:
@@ -206,7 +224,7 @@ def deliver_fund_message(
             row = session.get(FundDelivery, delivery_id)
             row.response_code = code
             if not attempt and status == "FAILED" and code == "CONNECT_FAILED":
-                quota = fund_notification_quota(session, local)
+                quota = fund_notification_quota(session, local, user_id=user_id)
                 if quota["remaining"] > 0:
                     row.attempts += 1
                     continue
@@ -249,4 +267,8 @@ if __name__ == "__main__":
         )
         print(status, code, reason or "")
         raise SystemExit(0 if status == "SENT" else 1)
-    print("模拟预览：77基金雷达 · 个人通道测试（FUND_SERVERCHAN_SENDKEY 已配置：" + ("是" if fund_sendkey_configured() else "否") + "）")
+    print(
+        "模拟预览：77基金雷达 · 个人通道测试（FUND_SERVERCHAN_SENDKEY 已配置："
+        + ("是" if fund_sendkey_configured() else "否")
+        + "）"
+    )
