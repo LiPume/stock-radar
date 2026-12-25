@@ -3,7 +3,16 @@ import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { Icon as VanIcon, Popup as VanPopup, Switch as VanSwitch, showConfirmDialog } from 'vant'
 import { timeText } from './api'
 import { deliveryText } from './display'
-import { checkingVersion, checkVersion, currentBuild, versionMessage } from './version'
+import {
+  checkingVersion,
+  checkVersion,
+  currentBuild,
+  currentNotes,
+  dismissReleaseNotice,
+  reopenReleaseNotice,
+  showReleaseNotice,
+  versionMessage,
+} from './version'
 import {
   fundApi,
   money,
@@ -425,6 +434,14 @@ function compactAction(entry: FundPoolView): { cls: string; title: string; sub: 
     }
   }
   return { cls: 'muted', title: '无信号 · 安心睡觉', sub: '未达止盈线' }
+}
+
+function splitNoteLine(text: string): { head: string; tail: string } {
+  const idx = text.indexOf('：')
+  if (idx > 0 && idx <= 16) {
+    return { head: text.slice(0, idx), tail: text.slice(idx + 1) }
+  }
+  return { head: '', tail: text }
 }
 
 function poolShortName(name: string): string {
@@ -1471,6 +1488,19 @@ onMounted(() => {
 
 <template>
   <section class="fd-shell">
+    <!-- 新版本首次进入单次更新速览（仅基金端展示，点「知道了」永久收起） -->
+    <section v-if="showReleaseNotice" class="fd-releaseCard" aria-label="版本更新速览">
+      <div class="fd-releaseHead">
+        <strong>✨ v{{ currentBuild.version }} 更新速览</strong>
+        <button type="button" class="fd-releaseAck" @click="dismissReleaseNotice">知道了</button>
+      </div>
+      <ul class="fd-releaseList">
+        <li v-for="(line, idx) in currentNotes" :key="idx">
+          <b v-if="splitNoteLine(line).head">{{ splitNoteLine(line).head }}：</b>{{ splitNoteLine(line).tail }}
+        </li>
+      </ul>
+    </section>
+
     <!-- 顶部极简总盈亏英雄条 + 右上角收起态「纪律」 -->
     <div class="fd-hero" v-if="data" :class="pnlClass(data.summary.total_est_today_profit)">
       <div class="fd-heroTop">
@@ -2307,9 +2337,19 @@ onMounted(() => {
         </div>
         <div class="fd-verBar">
           <span>版本 v{{ currentBuild.version }} · {{ currentBuild.commit.slice(0, 7) }}</span>
-          <button type="button" class="fd-tinyBtn" :disabled="checkingVersion" @click="checkVersion(true)">
-            {{ checkingVersion ? '检查中…' : versionMessage === '已是最新版本' ? '已是最新' : '检查更新' }}
-          </button>
+          <div class="fd-footActGroup">
+            <button
+              v-if="currentNotes.length"
+              type="button"
+              class="fd-tinyBtn"
+              @click="reopenReleaseNotice(); settingsOpen = false"
+            >
+              更新说明
+            </button>
+            <button type="button" class="fd-tinyBtn" :disabled="checkingVersion" @click="checkVersion(true)">
+              {{ checkingVersion ? '检查中…' : versionMessage === '已是最新版本' ? '已是最新' : '检查更新' }}
+            </button>
+          </div>
         </div>
       </div>
     </van-popup>

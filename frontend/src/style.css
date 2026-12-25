@@ -2404,3 +2404,60 @@ label small {
   border-color: #0f172a;
   color: #ffffff;
 }
+.updateNotes {
+  list-style: disc;
+  margin: 8px 0 10px;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: #1e293b;
+}
+.updateNotes li {
+  margin-bottom: 4px;
+}
+.fd-releaseCard {
+  background: linear-gradient(135deg, #eff6ff 0%, #f8fafc 100%);
+  border: 1px solid #bfdbfe;
+  border-radius: 14px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.06);
+}
+.fd-releaseHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+.fd-releaseHead strong {
+  font-size: 14px;
+  font-weight: 750;
+  color: #1e3a8a;
+}
+.fd-releaseAck {
+  padding: 4px 11px;
+  border-radius: 999px;
+  background: #1d4ed8;
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 650;
+}
+.fd-releaseList {
+  list-style: disc;
+  margin: 0;
+  padding-left: 17px;
+  font-size: 12.5px;
+  line-height: 1.58;
+  color: #334155;
+}
+.fd-releaseList li {
+  margin-bottom: 4px;
+}
+.fd-releaseList li:last-child {
+  margin-bottom: 0;
+}
+.fd-releaseList b {
+  color: #0f172a;
+  font-weight: 700;
+}

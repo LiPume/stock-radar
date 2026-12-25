@@ -10,6 +10,16 @@ const base = '/stock-radar/'
 const proxy = { '/api': { target: 'http://127.0.0.1:8765' } }
 const project = fileURLToPath(new URL('.', import.meta.url))
 const { version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'))
+function loadReleaseNotes(): string[] {
+  try {
+    const raw = JSON.parse(readFileSync(new URL('./release-notes.json', import.meta.url), 'utf8'))
+    return Array.isArray(raw?.fundNotes)
+      ? raw.fundNotes.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+      : []
+  } catch {
+    return []
+  }
+}
 function buildCommit(): string {
   if (process.env.GITHUB_SHA) return process.env.GITHUB_SHA
   try {
@@ -18,7 +28,7 @@ function buildCommit(): string {
     return 'local'
   }
 }
-const release = { version, commit: buildCommit(), builtAt: new Date().toISOString() }
+const release = { version, commit: buildCommit(), builtAt: new Date().toISOString(), notes: loadReleaseNotes() }
 
 export default defineConfig({
   base,

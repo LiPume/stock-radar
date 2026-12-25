@@ -4,15 +4,42 @@ interface Build {
   version: string
   commit: string
   builtAt: string
+  notes?: string[]
 }
 declare const __STOCK_RADAR_BUILD__: Build
 
 export const currentBuild = __STOCK_RADAR_BUILD__
+export const currentNotes: string[] = Array.isArray(currentBuild.notes)
+  ? currentBuild.notes.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+  : []
 export const onlineBuild = ref<Build | null>(null)
 export const checkingVersion = ref(false)
 export const applyingUpdate = ref(false)
 export const versionMessage = ref('')
 const dismissed = ref('')
+const SEEN_NOTES_KEY = 'stock_radar_fund_seen_notes_v1'
+function readSeenNotesVersion(): string {
+  try {
+    return window.localStorage.getItem(SEEN_NOTES_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+const seenNotesVersion = ref(typeof window === 'undefined' ? '' : readSeenNotesVersion())
+export const showReleaseNotice = computed(
+  () => currentNotes.length > 0 && seenNotesVersion.value !== currentBuild.version,
+)
+export function dismissReleaseNotice() {
+  seenNotesVersion.value = currentBuild.version
+  try {
+    window.localStorage.setItem(SEEN_NOTES_KEY, currentBuild.version)
+  } catch {
+    // Ignore storage quota/private-mode restrictions
+  }
+}
+export function reopenReleaseNotice() {
+  seenNotesVersion.value = ''
+}
 const identity = (build: Build) => [build.version, build.commit, build.builtAt].join('/')
 export const hasUpdate = computed(() => !!onlineBuild.value && identity(onlineBuild.value) !== identity(currentBuild))
 export const showUpdate = computed(() => !!onlineBuild.value && hasUpdate.value && dismissed.value !== identity(onlineBuild.value))
@@ -47,7 +74,10 @@ export async function checkVersion(manual = false) {
     const build = await response.json()
     if (!build || !['version', 'commit', 'builtAt'].every(key => typeof build[key] === 'string' && build[key]) ||
         !Number.isFinite(Date.parse(build.builtAt))) throw new Error()
-    onlineBuild.value = build
+    const cleanNotes = Array.isArray(build.notes)
+      ? build.notes.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0)
+      : []
+    onlineBuild.value = { version: build.version, commit: build.commit, builtAt: build.builtAt, notes: cleanNotes }
     versionMessage.value = hasUpdate.value ? '有新版本可用' : '已是最新版本'
     if (hasUpdate.value) void getRegistration().then(reg => reg?.update()).catch(() => {})
   } catch {

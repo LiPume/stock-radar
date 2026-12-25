@@ -393,6 +393,12 @@ onBeforeUnmount(() => {
     <p v-if="!online" class="notice" role="status">当前设备已离线，恢复网络后可继续检测。</p>
     <section v-if="showUpdate" class="notice" aria-label="发现新版本">
       <strong>发现新版本 {{ onlineBuild?.version }}</strong>
+      <ul
+        v-if="onlineBuild?.notes?.length && (role === 'fund' || (!signed && route === '/fund'))"
+        class="updateNotes"
+      >
+        <li v-for="(item, idx) in onlineBuild.notes" :key="idx">{{ item }}</li>
+      </ul>
       <p v-if="applyingUpdate || versionMessage !== '有新版本可用'" aria-live="polite">
         {{ applyingUpdate ? '正在应用更新…' : versionMessage }}
       </p>
