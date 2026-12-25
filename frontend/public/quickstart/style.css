@@ -105,7 +105,6 @@ body {
   line-height: 1.72;
   color: var(--ink);
   background: var(--bg);
-  overflow-x: clip;
   -webkit-font-smoothing: antialiased;
 }
 
