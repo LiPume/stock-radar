@@ -11,7 +11,12 @@
     }
   }
 
-  const savedTheme = localStorage.getItem(THEME_KEY);
+  let savedTheme = null;
+  try {
+    savedTheme = localStorage.getItem(THEME_KEY);
+  } catch {
+    // Ignore restricted WebView storage
+  }
   const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
   applyTheme(savedTheme || (prefersDark ? 'dark' : 'light'));
 
@@ -19,7 +24,11 @@
   if (themeBtn) {
     themeBtn.addEventListener('click', () => {
       const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
-      localStorage.setItem(THEME_KEY, next);
+      try {
+        localStorage.setItem(THEME_KEY, next);
+      } catch {
+        // Ignore restricted WebView storage
+      }
       applyTheme(next);
     });
   }
@@ -214,15 +223,13 @@
     if (e.key === 'Escape') closeLightbox();
   });
 
-  // Scroll spy for sidebar, mobile nav & right TOC
-  // NOTE: Never call element.scrollIntoView() inside a scroll spy — on mobile Safari / WeChat WebView
-  // it hijacks and cancels vertical touch scrolling on the page window. Use horizontal scrollLeft only.
+  // Desktop-only scroll spy for left sidebar & right TOC.
+  // Intentionally disabled on mobile (<= 900px) so touch scrolling stays 100% native with zero JS hooks.
   const sections = Array.from(document.querySelectorAll('section[id]'));
-  const navLinks = Array.from(document.querySelectorAll('.sidenav a[href^="#"], .toc a[href^="#"], .mobileNav a[href^="#"]'));
-  const mobileNavEl = document.querySelector('.mobileNav');
+  const navLinks = Array.from(document.querySelectorAll('.sidenav a[href^="#"], .toc a[href^="#"]'));
   let lastActiveId = '';
 
-  if ('IntersectionObserver' in window && sections.length) {
+  if (window.innerWidth > 900 && 'IntersectionObserver' in window && sections.length) {
     const observer = new IntersectionObserver(
       (entries) => {
         const visible = entries.filter((e) => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
@@ -231,12 +238,7 @@
         if (activeId === lastActiveId) return;
         lastActiveId = activeId;
         navLinks.forEach((a) => {
-          const on = a.getAttribute('href') === activeId;
-          a.classList.toggle('active', on);
-          if (on && mobileNavEl && mobileNavEl.contains(a)) {
-            const targetLeft = Math.max(0, a.offsetLeft - (mobileNavEl.clientWidth - a.offsetWidth) / 2);
-            mobileNavEl.scrollLeft = targetLeft;
-          }
+          a.classList.toggle('active', a.getAttribute('href') === activeId);
         });
       },
       { rootMargin: '-18% 0px -68% 0px', threshold: 0 }

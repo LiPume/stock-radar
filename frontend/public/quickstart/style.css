@@ -93,6 +93,7 @@
 }
 
 html {
+  height: auto;
   scroll-behavior: smooth;
   scroll-padding-top: calc(var(--topbar-h) + 56px);
   -webkit-text-size-adjust: 100%;
@@ -100,6 +101,8 @@ html {
 
 body {
   margin: 0;
+  height: auto;
+  min-height: 100%;
   font-family: var(--font-sans);
   font-size: 15.5px;
   line-height: 1.72;
@@ -1338,16 +1341,35 @@ pre,
 }
 
 @media (max-width: 900px) {
+  html {
+    scroll-behavior: auto;
+    scroll-padding-top: 72px;
+  }
+  .topbar {
+    background: var(--surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
   .topLinks {
     display: none;
   }
   .mobileNav {
     display: flex;
+    position: static;
+    top: auto;
+    background: var(--surface);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
   .shell {
-    grid-template-columns: minmax(0, 1fr);
+    display: block;
+    width: 100%;
+    max-width: 100%;
     padding: 16px 14px max(64px, env(safe-area-inset-bottom));
-    gap: 0;
+  }
+  .doc {
+    width: 100%;
+    max-width: 100%;
   }
   .sidenav {
     display: none;
@@ -1379,12 +1401,18 @@ pre,
     padding: 28px 0;
   }
   .stepGrid {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 20px;
-    align-items: start;
+    display: block;
+  }
+  .phoneWrap {
+    margin-top: 20px;
   }
   .phoneFrame {
-    max-width: min(268px, 78vw);
+    max-width: min(244px, 72vw);
+    padding: 6px;
+    border-radius: 24px;
+  }
+  .phoneFrame img {
+    border-radius: 19px;
   }
   .cardGrid {
     grid-template-columns: minmax(0, 1fr);
