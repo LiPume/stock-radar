@@ -44,24 +44,81 @@
     toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
   }
 
+  async function copyText(text, successMsg) {
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast(successMsg);
+    } catch {
+      const input = document.createElement('input');
+      input.value = text;
+      document.body.appendChild(input);
+      input.select();
+      document.execCommand('copy');
+      input.remove();
+      showToast(successMsg);
+    }
+  }
+
+  // Detect whether opened from inside the app / PWA standalone mode → show clean "退出" action
+  const isStandalone =
+    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+    Boolean(window.navigator && window.navigator.standalone);
+  const fromAppParam = new URLSearchParams(window.location.search).get('from') === 'app';
+  const fromSameOriginApp = Boolean(
+    document.referrer && document.referrer.includes('/stock-radar/') && !document.referrer.includes('/quickstart')
+  );
+  const isFromApp = isStandalone || fromAppParam || fromSameOriginApp;
+
+  if (isFromApp) {
+    const topExit = document.getElementById('topExitBtn');
+    const heroExit = document.getElementById('heroExitBtn');
+    const bottomExit = document.getElementById('bottomExitBtn');
+    if (topExit) topExit.textContent = '退出';
+    if (heroExit) heroExit.textContent = '返回基金工作台';
+    if (bottomExit) bottomExit.textContent = '退出指南';
+  }
+
   // Copy quickstart link buttons
   document.querySelectorAll('[data-copy-url]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const url = window.location.href.split('#')[0];
-      try {
-        await navigator.clipboard.writeText(url);
-        showToast('已复制快速上手链接，可直接发给朋友');
-      } catch {
-        const input = document.createElement('input');
-        input.value = url;
-        document.body.appendChild(input);
-        input.select();
-        document.execCommand('copy');
-        input.remove();
-        showToast('已复制快速上手链接');
+    btn.addEventListener('click', () => {
+      const url = window.location.origin + window.location.pathname;
+      void copyText(url, '已复制快速上手链接，可直接发给朋友');
+    });
+  });
+
+  // Safe WeChat Official Account article sheet on mobile / PWA (prevents getting trapped on mp.weixin.qq.com)
+  const WX_URL = 'https://mp.weixin.qq.com/s/mcfi9xgSnFiNWkOdX1p0jQ';
+  const wxModal = document.getElementById('wxModal');
+  const wxModalClose = document.getElementById('wxModalClose');
+  function closeWxModal() {
+    if (wxModal) wxModal.classList.remove('open');
+  }
+  document.querySelectorAll('[data-wx-article]').forEach((link) => {
+    link.addEventListener('click', (e) => {
+      if (isStandalone || window.innerWidth <= 900) {
+        e.preventDefault();
+        if (wxModal) wxModal.classList.add('open');
       }
     });
   });
+  document.querySelectorAll('[data-copy-wx-url]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void copyText(WX_URL, '已复制原文链接，请粘贴到微信打开');
+      closeWxModal();
+    });
+  });
+  document.querySelectorAll('[data-copy-wx-name]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      void copyText('Oops77', '已复制公众号名 Oops77');
+      closeWxModal();
+    });
+  });
+  if (wxModal) {
+    wxModal.addEventListener('click', (e) => {
+      if (e.target === wxModal) closeWxModal();
+    });
+  }
+  if (wxModalClose) wxModalClose.addEventListener('click', closeWxModal);
 
   // Copy code snippets
   document.querySelectorAll('[data-copy-code]').forEach((btn) => {
@@ -220,7 +277,10 @@
   }
   if (lightboxClose) lightboxClose.addEventListener('click', closeLightbox);
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeLightbox();
+    if (e.key === 'Escape') {
+      closeLightbox();
+      closeWxModal();
+    }
   });
 
   // Desktop-only scroll spy for left sidebar & right TOC.

@@ -19,7 +19,7 @@
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" type="image/png" href="../icon-192.png" />
     <link rel="apple-touch-icon" href="../icon-180.png" />
-    <link rel="stylesheet" href="./style.css?v=252" />
+    <link rel="stylesheet" href="./style.css?v=253" />
   </head>
   <body>
     <header class="topbar">
@@ -52,7 +52,7 @@
               />
             </svg>
           </a>
-          <a class="btnPrimary" href="../#/fund">打开工作台 ↗</a>
+          <a id="topExitBtn" class="btnPrimary" href="../#/fund">进入工作台 ↗</a>
         </div>
       </div>
     </header>
@@ -101,7 +101,7 @@
             <strong>14:35</strong> 微信直接推送结论——今天该补多少、卖多少，还是安心睡觉。
           </p>
           <div class="heroActions">
-            <a class="btnPrimary" href="../#/fund">直接打开基金工作台 ↗</a>
+            <a id="heroExitBtn" class="btnPrimary" href="../#/fund">直接打开基金工作台 ↗</a>
             <button type="button" class="btnGhost" data-copy-url>复制本指南链接分享</button>
           </div>
           <div class="heroStats">
@@ -133,6 +133,7 @@
                 href="https://mp.weixin.qq.com/s/mcfi9xgSnFiNWkOdX1p0jQ"
                 target="_blank"
                 rel="noopener noreferrer"
+                data-wx-article
               >
                 阅读公众号 Oops77 原文 ↗
               </a>
@@ -142,6 +143,7 @@
                 href="https://mp.weixin.qq.com/s/mcfi9xgSnFiNWkOdX1p0jQ"
                 target="_blank"
                 rel="noopener noreferrer"
+                data-wx-article
                 >关于77确定接下来的做T交易纪律</a
               >》。我们仅因个人认可这套仓位控制思路，将其参数化做成便于日常对照执行的提醒模板，<strong>方法论原创归原作者 Oops77 所有</strong>；不习惯这套参数也可在工作台内一键切换「均分网格 / 保守止盈」或完全自定义。
             </p>
@@ -563,14 +565,14 @@ cp .env.example .env
           </div>
           <div class="shareActions">
             <button type="button" class="btnLight" data-copy-url>复制本页分享链接</button>
-            <a class="btnLightOutline" href="../#/fund">进入持仓雷达 ↗</a>
+            <a id="bottomExitBtn" class="btnLightOutline" href="../#/fund">进入持仓雷达 ↗</a>
           </div>
         </div>
 
         <footer class="footerNote">
           <span>⚠️ 纯个人编程记账与规则提醒工具分享，不构成任何投资建议，理财有风险，入市需谨慎。</span>
           <span>
-            <a href="https://mp.weixin.qq.com/s/mcfi9xgSnFiNWkOdX1p0jQ" target="_blank" rel="noopener noreferrer">Oops77 纪律原文</a>
+            <a href="https://mp.weixin.qq.com/s/mcfi9xgSnFiNWkOdX1p0jQ" target="_blank" rel="noopener noreferrer" data-wx-article>Oops77 纪律原文</a>
             ·
             <a href="https://github.com/LiPume/stock-radar" target="_blank" rel="noopener noreferrer">GitHub 源码</a>
             ·
@@ -610,7 +612,35 @@ cp .env.example .env
       </div>
     </div>
 
+    <!-- Safe WeChat Official Account Article Modal (prevents mobile PWA navigation trap) -->
+    <div id="wxModal" class="wxModal" role="dialog" aria-modal="true" aria-labelledby="wxModalTitle">
+      <div class="wxModalCard">
+        <div class="wxModalHead">
+          <div>
+            <span class="originTag" style="margin-bottom: 4px">微信公众号原创出处</span>
+            <h3 id="wxModalTitle">Oops77 · 做T交易纪律原文</h3>
+          </div>
+          <button id="wxModalClose" class="wxCloseBtn" type="button" aria-label="关闭弹窗">×</button>
+        </div>
+        <p class="wxModalHint">
+          手机全屏 App 内直接跳转微信文章后系统可能不显示返回键。建议<strong>先复制链接粘贴到微信打开</strong>，或直接微信搜公众号 <strong>Oops77</strong> 查看。
+        </p>
+        <div class="wxModalActions">
+          <button type="button" class="btnPrimary" data-copy-wx-url>复制原文链接（推荐去微信看）</button>
+          <button type="button" class="btnGhost" data-copy-wx-name>复制公众号名：Oops77</button>
+        </div>
+        <div class="wxModalFoot">
+          <a
+            href="https://mp.weixin.qq.com/s/mcfi9xgSnFiNWkOdX1p0jQ"
+            target="_blank"
+            rel="noopener noreferrer"
+            >仍尝试直接打开网页 ↗</a
+          >
+        </div>
+      </div>
+    </div>
+
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
-    <script src="./app.js?v=252"></script>
+    <script src="./app.js?v=253"></script>
   </body>
 </html>

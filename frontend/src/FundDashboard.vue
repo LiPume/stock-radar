@@ -1481,6 +1481,25 @@ async function deleteMyAccount() {
   }
 }
 
+const copiedOops77 = ref(false)
+async function copyOops77Link() {
+  const url = 'https://mp.weixin.qq.com/s/mcfi9xgSnFiNWkOdX1p0jQ'
+  try {
+    await navigator.clipboard.writeText(url)
+  } catch {
+    const input = document.createElement('input')
+    input.value = url
+    document.body.appendChild(input)
+    input.select()
+    document.execCommand('copy')
+    input.remove()
+  }
+  copiedOops77.value = true
+  window.setTimeout(() => {
+    copiedOops77.value = false
+  }, 2600)
+}
+
 onMounted(() => {
   void load(true)
 })
@@ -1500,7 +1519,7 @@ onMounted(() => {
         </li>
       </ul>
       <div class="fd-releaseFoot">
-        <a class="fd-releaseGuide" href="./quickstart/" target="_blank" rel="noopener noreferrer">
+        <a class="fd-releaseGuide" href="./quickstart/?from=app">
           <van-icon aria-hidden="true" name="guide-o" />查看 3 分钟快速上手指南 ↗
         </a>
       </div>
@@ -1850,7 +1869,9 @@ onMounted(() => {
           </div>
           <div class="fd-originNote">
             默认「77 纪律」灵感参考公众号
-            <a href="https://mp.weixin.qq.com/s/mcfi9xgSnFiNWkOdX1p0jQ" target="_blank" rel="noopener noreferrer">Oops77 原文 ↗</a>（版权归原作者所有）。纯个人记账与规则提醒工具，不构成任何投资建议，理财有风险，入市需谨慎。
+            <button type="button" class="fd-inlineCopyBtn" @click="copyOops77Link">
+              {{ copiedOops77 ? '✓ 已复制链接，去微信粘贴打开' : 'Oops77 原文（点此复制链接去微信看）' }}
+            </button>（版权归原作者所有）。纯个人记账与规则提醒工具，不构成任何投资建议，理财有风险，入市需谨慎。
           </div>
         </div>
 
@@ -1859,7 +1880,7 @@ onMounted(() => {
             <button class="linkBtn" @click="showFullNotice = !showFullNotice">
               {{ showFullNotice ? '收起备忘' : '查看全文' }}
             </button>
-            <a class="linkBtn" href="./quickstart/" target="_blank" rel="noopener noreferrer">上手指南 ↗</a>
+            <a class="linkBtn" href="./quickstart/?from=app">上手指南 ↗</a>
           </div>
           <div class="fd-footActGroup">
             <button v-if="activePool" class="secondary compactBtn" @click="disciplineOpen = false; openPoolModal(activePool); showRuleEditor = true">
@@ -2342,7 +2363,7 @@ onMounted(() => {
 
         <!-- 4. 隐私与数据自主权 + 应用版本 -->
         <div class="fd-privacyBar">
-          <a class="linkBtn" href="./quickstart/" target="_blank" rel="noopener noreferrer">快速上手指南 ↗</a>
+          <a class="linkBtn" href="./quickstart/?from=app">快速上手指南 ↗</a>
           <button type="button" class="linkBtn" @click="exportMyData">导出全部数据 (JSON)</button>
           <button v-if="data?.user && !data.user.is_owner" type="button" class="linkBtn dangerLink" @click="deleteMyAccount">
             注销并清空账号

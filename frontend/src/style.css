@@ -2011,10 +2011,15 @@ label small {
   line-height: 1.55;
   color: #64748b;
 }
-.fd-originNote a {
+.fd-originNote a,
+.fd-inlineCopyBtn {
   color: #1d4ed8;
   font-weight: 600;
   text-decoration: underline;
+  font-size: inherit;
+  padding: 0;
+  display: inline;
+  text-align: left;
 }
 .fd-histBar {
   display: flex;

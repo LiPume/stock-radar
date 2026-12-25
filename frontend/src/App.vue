@@ -389,9 +389,7 @@ onBeforeUnmount(() => {
         <a
           v-if="role === 'fund'"
           class="headerGuide"
-          href="./quickstart/"
-          target="_blank"
-          rel="noopener noreferrer"
+          href="./quickstart/?from=app"
           ><van-icon aria-hidden="true" name="guide-o" />指南</a
         >
         <button class="logout" @click="signOut"><van-icon aria-hidden="true" name="revoke" />退出</button>

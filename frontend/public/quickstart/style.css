@@ -1306,6 +1306,89 @@ pre,
   place-items: center;
 }
 
+/* Safe WeChat Article Modal */
+.wxModal {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: rgba(9, 18, 30, 0.62);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+}
+
+.wxModal.open {
+  display: flex;
+}
+
+.wxModalCard {
+  width: 100%;
+  max-width: 400px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 20px 20px 16px;
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.34);
+}
+
+.wxModalHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.wxModalHead h3 {
+  margin: 0;
+  font-size: 17px;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.wxCloseBtn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+  color: var(--ink-2);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+}
+
+.wxModalHint {
+  margin: 0 0 16px;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--ink-2);
+}
+
+.wxModalActions {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.wxModalActions .btnPrimary,
+.wxModalActions .btnGhost {
+  width: 100%;
+  min-height: 42px;
+}
+
+.wxModalFoot {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  text-align: center;
+  font-size: 12.8px;
+}
+
 /* Toast */
 .toast {
   position: fixed;
