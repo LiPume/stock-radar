@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250" role="img" aria-label="持仓雷达 · Stock Radar">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0D223C"/>
+      <stop offset="55%" stop-color="#143862"/>
+      <stop offset="100%" stop-color="#19467A"/>
+    </linearGradient>
+    <radialGradient id="sweepGlow" cx="84%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#5AA5FF" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#3A82F6" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#143862" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="radarBeam" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7CC0FF" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#7CC0FF" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#9CC4F4" stroke-opacity="0.07" stroke-width="1"/>
+    </pattern>
+    <clipPath id="cardClip">
+      <rect x="0" y="0" width="960" height="250" rx="22"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#cardClip)">
+    <!-- Base Deep Maritime Navy Card -->
+    <rect width="960" height="250" fill="url(#bg)"/>
+    <rect width="960" height="250" fill="url(#grid)"/>
+    <rect width="960" height="250" fill="url(#sweepGlow)"/>
+
+    <!-- Right-side Precision Radar Instrument Scope -->
+    <g transform="translate(808, 125)">
+      <circle r="134" fill="none" stroke="#8CBCEB" stroke-opacity="0.14" stroke-width="1"/>
+      <circle r="94" fill="none" stroke="#8CBCEB" stroke-opacity="0.18" stroke-width="1"/>
+      <circle r="54" fill="none" stroke="#8CBCEB" stroke-opacity="0.24" stroke-width="1"/>
+      <line x1="-148" y1="0" x2="148" y2="0" stroke="#8CBCEB" stroke-opacity="0.14" stroke-width="1"/>
+      <line x1="0" y1="-148" x2="0" y2="148" stroke="#8CBCEB" stroke-opacity="0.14" stroke-width="1"/>
+      <path d="M 0 0 L 76 -110 A 134 134 0 0 1 124 -50 Z" fill="url(#radarBeam)"/>
+      <line x1="0" y1="0" x2="76" y2="-110" stroke="#9BD0FF" stroke-opacity="0.72" stroke-width="1.5"/>
+      <!-- Signal Blips -->
+      <circle cx="0" cy="0" r="4" fill="#F59E0B"/>
+      <circle cx="48" cy="-42" r="5" fill="#10B981" fill-opacity="0.28"/>
+      <circle cx="48" cy="-42" r="2.8" fill="#34D399"/>
+      <circle cx="-62" cy="28" r="5" fill="#F87171" fill-opacity="0.28"/>
+      <circle cx="-62" cy="28" r="2.8" fill="#FB7185"/>
+    </g>
+
+    <!-- Top Eyebrow Pill -->
+    <g transform="translate(52, 40)">
+      <rect x="0" y="0" width="232" height="26" rx="13" fill="#FFFFFF" fill-opacity="0.10" stroke="#A7CCF5" stroke-opacity="0.25" stroke-width="1"/>
+      <circle cx="16" cy="13" r="4" fill="#34D399"/>
+      <text x="28" y="17.5" fill="#DCEBFF" font-size="12" font-weight="600" letter-spacing="0.6" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">14:35 纪律提醒 · 多人开源自托管</text>
+    </g>
+
+    <!-- Main Title -->
+    <text x="52" y="114" fill="#FFFFFF" font-size="40" font-weight="700" letter-spacing="-0.5" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">持仓雷达</text>
+    <text x="228" y="114" fill="#8AB8EC" font-size="30" font-weight="500" letter-spacing="0.2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">Stock Radar</text>
+
+    <!-- Value Proposition Line -->
+    <text x="52" y="150" fill="#CFE1F7" font-size="16" font-weight="400" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">给基金定投和场内持仓装上「10 层仓位纪律 + 微信日报」的轻量手机工作台</text>
+
+    <!-- Signature 4-Zone 10-Layer Discipline Ruler -->
+    <g transform="translate(52, 178)">
+      <!-- Safe 1-2 -->
+      <rect x="0" y="0" width="32" height="24" rx="6" fill="#E69B2E"/>
+      <text x="16" y="16.5" text-anchor="middle" fill="#FFFFFF" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace">1</text>
+      <rect x="38" y="0" width="32" height="24" rx="6" fill="#E69B2E"/>
+      <text x="54" y="16.5" text-anchor="middle" fill="#FFFFFF" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace">2</text>
+      <!-- Daily 3-5 -->
+      <rect x="82" y="0" width="32" height="24" rx="6" fill="#3B82F6"/>
+      <text x="98" y="16.5" text-anchor="middle" fill="#FFFFFF" font-size="12" font-weight="700" font-family="ui-monospace, Menlo, monospace">3</text>
+      <rect x="120" y="0" width="32" height="24" rx="6" fill="#3B82F6" fill-opacity="0.32" stroke="#60A5FA" stroke-opacity="0.55"/>
+      <text x="136" y="16.5" text-anchor="middle" fill="#DBEAFE" font-size="12" font-weight="600" font-family="ui-monospace, Menlo, monospace">4</text>
+      <rect x="158" y="0" width="32" height="24" rx="6" fill="#3B82F6" fill-opacity="0.32" stroke="#60A5FA" stroke-opacity="0.55"/>
+      <text x="174" y="16.5" text-anchor="middle" fill="#DBEAFE" font-size="12" font-weight="600" font-family="ui-monospace, Menlo, monospace">5</text>
+      <!-- Rebound 6-8 -->
+      <rect x="202" y="0" width="32" height="24" rx="6" fill="#8B5CF6" fill-opacity="0.28" stroke="#A78BFA" stroke-opacity="0.55"/>
+      <text x="218" y="16.5" text-anchor="middle" fill="#EDE9FE" font-size="12" font-weight="600" font-family="ui-monospace, Menlo, monospace">6</text>
+      <rect x="240" y="0" width="32" height="24" rx="6" fill="#8B5CF6" fill-opacity="0.28" stroke="#A78BFA" stroke-opacity="0.55"/>
+      <text x="256" y="16.5" text-anchor="middle" fill="#EDE9FE" font-size="12" font-weight="600" font-family="ui-monospace, Menlo, monospace">7</text>
+      <rect x="278" y="0" width="32" height="24" rx="6" fill="#8B5CF6" fill-opacity="0.28" stroke="#A78BFA" stroke-opacity="0.55"/>
+      <text x="294" y="16.5" text-anchor="middle" fill="#EDE9FE" font-size="12" font-weight="600" font-family="ui-monospace, Menlo, monospace">8</text>
+      <!-- Cap 9-10 -->
+      <rect x="322" y="0" width="32" height="24" rx="6" fill="#FFFFFF" fill-opacity="0.08" stroke="#94A3B8" stroke-opacity="0.4"/>
+      <text x="338" y="16.5" text-anchor="middle" fill="#CBD5E1" font-size="12" font-weight="600" font-family="ui-monospace, Menlo, monospace">9</text>
+      <rect x="360" y="0" width="32" height="24" rx="6" fill="#FFFFFF" fill-opacity="0.08" stroke="#94A3B8" stroke-opacity="0.4"/>
+      <text x="376" y="16.5" text-anchor="middle" fill="#CBD5E1" font-size="12" font-weight="600" font-family="ui-monospace, Menlo, monospace">10</text>
+
+      <!-- Legend next to ruler -->
+      <text x="412" y="16.5" fill="#A9C7EA" font-size="12.5" font-weight="500" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">1-2 安全仓 · 3-5 日常 · 6-8 博反弹 · 9-10 封顶</text>
+    </g>
+
+    <!-- Subtle inner border -->
+    <rect x="0.75" y="0.75" width="958.5" height="248.5" rx="21.25" fill="none" stroke="#9CC4F4" stroke-opacity="0.22" stroke-width="1.5"/>
+  </g>
+</svg>

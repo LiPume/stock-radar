@@ -2330,6 +2330,7 @@ onMounted(() => {
 
         <!-- 4. 隐私与数据自主权 + 应用版本 -->
         <div class="fd-privacyBar">
+          <a class="linkBtn" href="./quickstart/" target="_blank" rel="noopener noreferrer">快速上手指南 ↗</a>
           <button type="button" class="linkBtn" @click="exportMyData">导出全部数据 (JSON)</button>
           <button v-if="data?.user && !data.user.is_owner" type="button" class="linkBtn dangerLink" @click="deleteMyAccount">
             注销并清空账号

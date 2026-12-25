@@ -77,6 +77,7 @@ export default defineConfig({
         navigateFallback: 'index.html',
         navigateFallbackAllowlist: [/^\/stock-radar\/(?:index\.html)?$/],
         globPatterns: ['**/*.{js,css,html,png,woff2,ttf}'],
+        globIgnores: ['quickstart/**'],
         runtimeCaching: [],
       },
     }),

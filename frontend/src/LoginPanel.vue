@@ -253,6 +253,10 @@ onMounted(() => {
           >
             {{ registering ? '已有账号？直接登录' : '新用户？注册个人账号' }}
           </button>
+          <span class="loginSwitchSep" aria-hidden="true">·</span>
+          <a class="quietRegisterLink" href="./quickstart/" target="_blank" rel="noopener noreferrer">
+            3 分钟快速上手指南 ↗
+          </a>
         </div>
       </form>
 

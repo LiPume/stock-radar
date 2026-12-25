@@ -50,3 +50,6 @@ coverage/
 
 # Local cloud SSH material (including extensionless keypairs)
 /backend/key/
+
+# Raw unmasked screenshots (only commit sanitized assets under docs/assets and frontend/public/quickstart/img)
+页面展示/

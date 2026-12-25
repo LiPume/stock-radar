@@ -2047,12 +2047,20 @@ label small {
 }
 .loginSwitchRow {
   margin-top: 12px;
-  text-align: center;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 2px 6px;
+}
+.loginSwitchSep {
+  color: #cbd5e1;
+  font-size: 13px;
 }
 .quietRegisterLink {
   font-size: 13px;
   color: var(--muted);
-  padding: 6px 8px;
+  padding: 6px 6px;
 }
 .quietRegisterLink:hover {
   color: var(--blue);
