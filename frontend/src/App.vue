@@ -396,7 +396,9 @@ onBeforeUnmount(() => {
       <p v-if="applyingUpdate || versionMessage !== '有新版本可用'" aria-live="polite">
         {{ applyingUpdate ? '正在应用更新…' : versionMessage }}
       </p>
-      <p v-if="signed">立即更新会刷新页面，请在更新后重新登录。</p>
+      <p v-if="signed">
+        {{ role === 'fund' ? '立即更新会刷新页面，登录状态会自动保留。' : '立即更新会刷新页面，请在更新后重新登录。' }}
+      </p>
       <button class="primary" :disabled="applyingUpdate || !online" @click="applyUpdate">立即更新</button>
       <button class="linkBtn" :disabled="applyingUpdate" @click="dismissUpdate">稍后</button>
     </section>

@@ -841,7 +841,25 @@ label small {
     padding-inline: 18px;
   }
   .van-popup--bottom {
-    max-height: 92dvh;
+    bottom: var(--kb-inset, 0px) !important;
+    max-height: min(92dvh, calc(var(--vv-height, 100dvh) - 12px)) !important;
+    overscroll-behavior: contain;
+    transition: bottom 0.16s ease-out;
+  }
+  html.kb-open .van-popup--bottom .sheet {
+    padding-bottom: calc(140px + env(safe-area-inset-bottom));
+  }
+  html.kb-input-focused:not(.kb-open) .van-popup--bottom .sheet {
+    padding-bottom: calc(46dvh + env(safe-area-inset-bottom));
+  }
+  html.kb-input-focused:not(.kb-open) main {
+    padding-bottom: 42dvh;
+  }
+  .sheet input,
+  .sheet textarea,
+  .sheet select {
+    scroll-margin-top: 24px;
+    scroll-margin-bottom: 120px;
   }
   .brand {
     font-size: 18px;
@@ -2157,4 +2175,12 @@ label small {
   min-height: 36px;
   padding: 5px 7px;
   font-size: 13px;
+}
+.fd-verBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 8px;
+  font-size: 11px;
+  color: #94a3b8;
 }

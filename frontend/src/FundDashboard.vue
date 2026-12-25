@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { Icon as VanIcon, Popup as VanPopup, Switch as VanSwitch, showConfirmDialog } from 'vant'
 import { timeText } from './api'
 import { deliveryText } from './display'
+import { checkingVersion, checkVersion, currentBuild, versionMessage } from './version'
 import {
   fundApi,
   money,
@@ -1865,11 +1866,17 @@ onMounted(() => {
           <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存设置' }}</button>
         </form>
 
-        <!-- 4. 隐私与数据自主权 -->
+        <!-- 4. 隐私与数据自主权 + 应用版本 -->
         <div class="fd-privacyBar">
           <button type="button" class="linkBtn" @click="exportMyData">导出全部数据 (JSON)</button>
           <button v-if="data?.user && !data.user.is_owner" type="button" class="linkBtn dangerLink" @click="deleteMyAccount">
             注销并清空账号
+          </button>
+        </div>
+        <div class="fd-verBar">
+          <span>版本 v{{ currentBuild.version }} · {{ currentBuild.commit.slice(0, 7) }}</span>
+          <button type="button" class="fd-tinyBtn" :disabled="checkingVersion" @click="checkVersion(true)">
+            {{ checkingVersion ? '检查中…' : versionMessage === '已是最新版本' ? '已是最新' : '检查更新' }}
           </button>
         </div>
       </div>
