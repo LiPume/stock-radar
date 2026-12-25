@@ -811,10 +811,13 @@ class FundService:
 
             # Step 3: Compute OFF_FUND quotes (Official NAV > Holdings Penetration > Proxy Fallback)
             for fcode, it in off_fund_meta.items():
+                imkt = (it.market or "CN").upper()
+                raw_hol = market_holiday_reason(local_now.date(), imkt)
+                overseas_hol = raw_hol if (imkt != "CN" and raw_hol not in (None, "周末休市", "A股休市")) else None
                 snap = compute_off_fund_snapshot(
                     fund_code=fcode,
                     name=it.name,
-                    market=(it.market or "CN").upper(),
+                    market=imkt,
                     proxy_etf_code=(it.proxy_etf_code or "").upper(),
                     position_ratio=it.position_ratio,
                     official_nav=nav_by_code.get(fcode),
@@ -822,6 +825,7 @@ class FundService:
                     underlying_quotes=market_quotes,
                     now=local_now,
                     is_trading_day=is_trading,
+                    overseas_holiday=overseas_hol,
                 )
                 all_snapshots[f"{fcode}.OF"] = snap
 
@@ -1250,12 +1254,25 @@ class FundService:
         if refresh_first:
             self._refresh_items(items, now, force=True)
 
-        prefer_hk = now.hour * 60 + now.minute >= 15 * 60
+        prefer_hk = is_hk_trading_day(now.date()) and now.hour * 60 + now.minute >= 15 * 60
+        today_str = now.date().isoformat()
         with self.db.sessions.begin() as session:
             user = session.get(FundUser, uid)
             quotes = self._load_quotes_map(session)
             evaluated = self._evaluate_user(session, uid, now.date(), quotes, prefer_hk_index=prefer_hk)
-            title, body, has_action = format_daily_report(evaluated, now)
+            sip_rows = session.execute(
+                select(FundTransaction.amount, FundItem.name)
+                .join(FundItem, FundTransaction.fund_item_id == FundItem.id)
+                .join(FundPool, FundItem.pool_id == FundPool.id)
+                .where(
+                    FundPool.user_id == uid,
+                    FundTransaction.trade_date == today_str,
+                    FundTransaction.sip_key.is_not(None),
+                )
+                .order_by(FundTransaction.id)
+            ).all()
+            today_sips = [{"item_name": r[1], "amount": float(r[0])} for r in sip_rows]
+            title, body, has_action = format_daily_report(evaluated, now, today_sips=today_sips)
             report = FundReport(
                 user_id=uid,
                 trade_date=now.date().isoformat(),

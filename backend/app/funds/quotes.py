@@ -669,12 +669,13 @@ def compute_off_fund_snapshot(
     underlying_quotes: Mapping[str, Mapping],
     now: datetime,
     is_trading_day: bool,
+    overseas_holiday: str | None = None,
 ) -> dict:
     """Pure computation combining Official NAV + Holdings-Penetration Intraday Estimate + Proxy Fallback.
 
     Priority:
       1. Official NAV when `nav_date == today` (evening published -> matches Alipay 100%),
-         OR when market is closed/holiday/pre-open (before 09:30).
+         OR when market is closed/holiday/pre-open (before 09:30), OR when overseas market is on holiday.
       2. Intraday holdings penetration (ETF ratio + top stocks, or HK index * ratio for HK QDII).
       3. Proxy ETF scaled fallback when holdings unavailable.
     """
@@ -683,13 +684,18 @@ def compute_off_fund_snapshot(
     fetched = local.isoformat(timespec="seconds")
     key = f"{fund_code}.OF"
     now_min = local.hour * 60 + local.minute
-    pre_open_or_holiday = (not is_trading_day) or (now_min < 9 * 60 + 30)
+    pre_open_or_holiday = (not is_trading_day) or (now_min < 9 * 60 + 30) or bool(overseas_holiday)
 
     # 1. Official NAV: exact match to Alipay when today's NAV is out, or before trading starts / on holidays
     if official_nav and official_nav.get("unit_nav") and official_nav.get("change_pct") is not None:
         nav_date = str(official_nav.get("nav_date") or "")
         if nav_date == today_str or pre_open_or_holiday:
-            label = f"正式净值 {nav_date[5:]}" if nav_date == today_str else f"上日净值 {nav_date[5:]}"
+            if nav_date == today_str:
+                label = f"正式净值 {nav_date[5:]}"
+            elif overseas_holiday:
+                label = f"{overseas_holiday} · 上日净值 {nav_date[5:]}"
+            else:
+                label = f"上日净值 {nav_date[5:]}"
             return {
                 "etf_code": key,
                 "name": name or key,

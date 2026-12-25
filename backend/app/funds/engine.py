@@ -637,6 +637,8 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
     settled_today_profit = getattr(item, "settled_today_profit", None)
     qdate = (quote.get("quote_date") if quote else None) or as_of.isoformat()
     settled_for_quote = bool(settled_date and qdate and settled_date >= qdate)
+    raw_hol = market_holiday_reason(as_of, market)
+    overseas_holiday = raw_hol if (market != "CN" and raw_hol not in (None, "周末休市", "A股休市")) else None
 
     # Off-exchange fund shares bought TODAY haven't priced yet and don't earn today's return.
     today_pending_buy = 0.0
@@ -645,7 +647,15 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
             if tx.direction == "BUY" and tx.trade_date >= qdate and tx.confirm_date > qdate:
                 today_pending_buy += max(0.0, float(tx.amount))
 
-    if quote_ok and change_pct is not None:
+    if overseas_holiday:
+        # Overseas exchange closed today (e.g. HK/US Christmas, Thanksgiving, Good Friday):
+        # zero today's move so yesterday's quote is never misreported as today's P&L.
+        prev_earning_base = _round2(max(0.0, current_value - today_pending_buy))
+        est_today_profit = 0.0
+        est_cumulative_profit = cumulative_profit
+        est_current_value = current_value
+        settled_for_quote = True
+    elif quote_ok and change_pct is not None:
         if settled_for_quote:
             settled_end = max(0.0, current_value - today_pending_buy)
             if settled_today_profit is not None and settled_date == qdate:
@@ -711,6 +721,7 @@ def evaluate_item(item: object, transactions: Iterable[object], quote: Mapping |
         "notes": item.notes or "",
         "enabled": bool(item.enabled),
         "synced_at": item.synced_at,
+        "holiday_reason": overseas_holiday,
         "quote": {
             "etf_code": resolved_code,
             "name": (quote.get("name") if quote and quote.get("name") else None) or item.proxy_etf_name or item.name,
@@ -810,8 +821,11 @@ def evaluate_pool(
     est_today_profit = _round2(sum(i["est_today_profit"] for i in active_items))
     est_cumulative_profit = _round2(sum(i["est_cumulative_profit"] for i in active_items))
     all_settled_today = bool(active_items) and all(i["settled_today"] for i in active_items)
-    if prev_earning_base > 0.01 and any(i["quote"]["ok"] or i["settled_today"] for i in active_items):
-        pool_change_pct: float | None = round(est_today_profit / prev_earning_base * 100.0, 2)
+    all_overseas_holiday = bool(active_items) and all(i.get("holiday_reason") for i in active_items)
+    if all_overseas_holiday:
+        pool_change_pct: float | None = None
+    elif prev_earning_base > 0.01 and any(i["quote"]["ok"] or i["settled_today"] for i in active_items):
+        pool_change_pct = round(est_today_profit / prev_earning_base * 100.0, 2)
     else:
         pool_change_pct = None
 
@@ -831,8 +845,22 @@ def evaluate_pool(
         for ready in it["special_30d_ready"]:
             extra_notes.append(f"{it['name']}有 {ready['amount']:.0f} 元 A 类份额已满 30 天，可免赎回费清掉")
 
+    # Priority 0: All items in this direction are closed for an overseas exchange holiday (e.g. Christmas)
+    if all_overseas_holiday:
+        hol_label = str(active_items[0]["holiday_reason"])
+        decision = {
+            "action": "HOLIDAY",
+            "severity": "MUTED",
+            "has_action": False,
+            "headline": f"⚪️ {hol_label}，今日暂停申赎",
+            "detail": f"今日为{hol_label}，境外标的暂停申购/赎回，定投自动顺延至下一共同交易日。",
+            "suggested_min_amount": 0.0,
+            "suggested_max_amount": 0.0,
+            "suggested_layers_text": "境外休市",
+            "sell_fraction": None,
+        }
     # Priority 1: Profit protection line
-    if rules["profit_take_enabled"] and est_cumulative_profit >= profit_target and current_value > base_amount + 0.01:
+    elif rules["profit_take_enabled"] and est_cumulative_profit >= profit_target and current_value > base_amount + 0.01:
         need_sell = _round2(max(0.0, current_value - base_amount))
         free_sell = _round2(min(need_sell, eligible_sell_amount if rules["only_sell_eligible"] else need_sell))
         locked_part = _round2(max(0.0, need_sell - free_sell))
@@ -874,7 +902,8 @@ def evaluate_pool(
                 f"接近 {take_pct_label} 保收益线：预估累计收益 {est_cumulative_profit:+.2f} 元 / 目标 {profit_target:.0f} 元"
             )
 
-        chg = float(ref["change_pct"])
+        # Round to 2 decimals before tier comparison so displayed "-3.00%" always matches the >= 3% tier cleanly
+        chg = round(float(ref["change_pct"]), 2)
         ref_label = f"{ref['etf_name']}({ref['etf_code']}) {chg:+.2f}%"
         buy_tiers = rules["buy_tiers"]
         sell_tiers = rules["sell_tiers"]
@@ -1062,7 +1091,11 @@ def evaluate_pool(
             "cumulative_profit": cumulative_profit,
             "est_today_profit": est_today_profit,
             "est_cumulative_profit": est_cumulative_profit,
-            "pool_change_pct": pool_change_pct if pool_change_pct is not None else (round(float(ref["change_pct"]), 2) if ref else None),
+            "pool_change_pct": (
+                None
+                if all_overseas_holiday
+                else (pool_change_pct if pool_change_pct is not None else (round(float(ref["change_pct"]), 2) if ref else None))
+            ),
             "all_settled_today": all_settled_today,
             "profit_target": profit_target,
             "profit_warn": profit_warn,

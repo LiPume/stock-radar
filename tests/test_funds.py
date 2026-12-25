@@ -352,12 +352,12 @@ class FundQuotesAndIsolationTest(unittest.TestCase):
             second = svc.scheduled_tick()
             self.assertIsNone(second)
             self.assertEqual(len(sent), 1)
-            # Both robot ETFs must appear in the formatted daily report
+            # All 4 funds must appear cleanly in the mobile formatted daily report
             title, body = sent[0]
-            self.assertIn("562500.SH", body)
-            self.assertIn("159530.SZ", body)
-            self.assertIn("513180.SH", body)
-            self.assertIn("159852.SZ", body)
+            self.assertIn("华夏机器人", body)
+            self.assertIn("易方达机器人C", body)
+            self.assertIn("华夏恒生科技", body)
+            self.assertIn("嘉实软件C", body)
             # Default positions are all <= 2 layers (robot=2.0, hstech=0.25, software=0.5), so safe-position guard applies!
             self.assertIn("安心睡觉", title)
             self.assertEqual(svc.dashboard()["market_phase"], "TRADING")
@@ -1287,6 +1287,104 @@ class FundApiIsolationTest(unittest.TestCase):
                 self.assertEqual(del_res.status_code, 200)
                 self.assertEqual(len(del_res.json()["data"]["dashboard"]["sip_plans"]), 1)
                 self.assertEqual(len(del_res.json()["data"]["dashboard"]["pools"][0]["items"][0]["transactions"]), 2)
+
+    def test_report_rounding_boundary_overseas_holiday_and_compact_color_format(self) -> None:
+        """-2.996% rounds to -3.00% and triggers BUY_DIP consistently; HK/US Christmas holiday
+        reports HOLIDAY with 0.00 today profit; compact color report includes today P&L & SIP line."""
+        # 1. Rounding consistency: -2.996% displays as -3.00% and cleanly triggers >= 3% dip buy
+        pool_cn = PoolConfig(id=1, slug="robot", name="机器人方向", total_budget=4000.0)
+        item_cn = _make_item(1, 1, "易方达机器人C", "159530.SZ", 800.0, 10.0)
+        item_cn.fund_code = "020973"
+        q_cn = {
+            "020973.OF": {
+                "etf_code": "020973.OF",
+                "name": "易方达机器人C",
+                "price": 1.341,
+                "prev_close": 1.382,
+                "change_pct": -2.996,
+                "quote_date": "2026-12-25",
+                "quote_kind": "HOLDINGS_EST",
+                "detail": "持仓穿透 95%",
+                "provider": "holdings-etf",
+                "fetched_at": "2026-12-25T14:35:00+08:00",
+                "error": None,
+            }
+        }
+        ev_cn = evaluate_pool(pool_cn, [(item_cn, [])], q_cn, date(2026, 12, 25))
+        self.assertEqual(ev_cn["decision"]["action"], "BUY_DIP")
+        self.assertTrue(ev_cn["decision"]["has_action"])
+
+        # 2. Overseas Christmas Day (2026-12-25) on HK pool -> HOLIDAY, 0.00 today P&L (not stale +0.76%)
+        pool_hk = PoolConfig(id=2, slug="hstech", name="恒生科技方向", total_budget=2000.0)
+        item_hk = _make_item(2, 2, "华夏恒生科技联接", "513180.SH", 500.0, 20.0)
+        item_hk.market = "HK"
+        item_hk.fund_code = "013402"
+        q_hk = {
+            "013402.OF": {
+                "etf_code": "013402.OF",
+                "name": "华夏恒生科技联接",
+                "price": 0.603,
+                "prev_close": 0.598,
+                "change_pct": 0.76,
+                "quote_date": "2026-12-24",
+                "quote_kind": "OFFICIAL_NAV",
+                "detail": "港股休市（圣诞节） · 上日净值 12-24",
+                "provider": "eastmoney-nav",
+                "fetched_at": "2026-12-25T14:35:00+08:00",
+                "error": None,
+            }
+        }
+        ev_hk = evaluate_pool(pool_hk, [(item_hk, [])], q_hk, date(2026, 12, 25))
+        self.assertEqual(ev_hk["decision"]["action"], "HOLIDAY")
+        self.assertFalse(ev_hk["decision"]["has_action"])
+        self.assertEqual(ev_hk["metrics"]["est_today_profit"], 0.0)
+        self.assertIsNone(ev_hk["metrics"]["pool_change_pct"])
+
+        # 3. Mobile-rich report: 3-col table, zero fullwidth pipes/backtick pills/double bullets,
+        # hard line breaks ("  \n"), A/C sibling disambiguation, unlock countdown, holiday, SIP
+        item_cn_a = _make_item(10, 1, "华夏中证机器人联接", "562500.SH", 400.0, 5.0)
+        item_cn_a.share_class = "A"
+        item_cn_c = _make_item(11, 1, "华夏中证机器人联接", "562500.SH", 400.0, 5.0)
+        item_cn_c.share_class = "C"
+        q_sib = {
+            "562500.SH": {
+                "etf_code": "562500.SH",
+                "name": "机器人ETF",
+                "price": 1.0,
+                "prev_close": 1.03,
+                "change_pct": -3.0,
+                "quote_date": "2026-12-25",
+                "quote_kind": "HOLDINGS_EST",
+                "detail": "持仓穿透 95%",
+                "provider": "holdings-etf",
+                "fetched_at": "2026-12-25T14:35:00+08:00",
+                "error": None,
+            }
+        }
+        tx_locked = _make_tx(99, 10, "BUY", "2026-12-24", "2026-12-25", 400.0, min_hold_days=7)
+        ev_sib = evaluate_pool(pool_cn, [(item_cn_a, [tx_locked]), (item_cn_c, [])], q_sib, date(2026, 12, 25))
+        title, body, has_action = format_daily_report(
+            [ev_sib, ev_hk],
+            datetime(2026, 12, 25, 14, 35, tzinfo=SHANGHAI),
+            today_sips=[{"item_name": "广发纳斯达克100ETF联接人民币(QDII)A", "amount": 100.0}],
+        )
+        self.assertTrue(has_action)
+        self.assertIn("机器人", title)
+        self.assertIn("今日", title)
+        self.assertIn("| 方向 | 涨跌 | 结论 |", body)
+        self.assertIn("-3.00%", body)
+        self.assertIn("华夏机器人A", body)
+        self.assertIn("华夏机器人C", body)
+        self.assertIn("今日定投", body)
+        self.assertIn("广发纳指100A", body)
+        self.assertIn("港股休市（圣诞节）", body)
+        self.assertIn("最快剩", body)
+        self.assertIn("  \n", body)  # genuine ServerChan Markdown hard line breaks
+        self.assertNotIn("｜", body)  # zero noisy fullwidth pipes
+        self.assertNotIn("`", body)  # zero gray inline-code boxes
+        self.assertNotIn("- 🟢", body)  # zero double-bullet collision
+        self.assertNotIn("穿透", body)
+        self.assertNotIn("昨收", body)
 
 
 if __name__ == "__main__":
