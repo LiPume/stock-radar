@@ -1211,6 +1211,9 @@ label small {
   justify-content: space-between;
   gap: 10px;
 }
+.fd-cardHeadLeft {
+  min-width: 0;
+}
 .fd-cardTitleRow {
   display: flex;
   align-items: center;
@@ -1223,11 +1226,38 @@ label small {
   letter-spacing: -0.03em;
   color: #0f172a;
 }
+.fd-editDirBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: #f1f5f9;
+  border: 1px solid #dbe4ee;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 650;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.fd-editDirBtn:hover,
+.fd-editDirBtn:active {
+  background: #e2e8f0;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+.fd-cardSubRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+  margin-top: 4px;
+}
 .fd-cardSub {
-  display: block;
+  display: inline-block;
   font-size: 12px;
   color: #64748b;
-  margin-top: 2px;
+  margin-top: 0;
 }
 .fd-zonePill {
   font-size: 11px;
@@ -2183,4 +2213,38 @@ label small {
   margin-top: 8px;
   font-size: 11px;
   color: #94a3b8;
+}
+.fd-modalErr {
+  margin: 0 0 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.fd-dangerBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  margin-top: 10px;
+  padding: 0 16px;
+  border-radius: 10px;
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #dc2626;
+  font-size: 14px;
+  font-weight: 700;
+}
+.fd-dangerBtn:hover:enabled,
+.fd-dangerBtn:active:enabled {
+  background: #fee2e2;
+  border-color: #fca5a5;
+}
+.fd-dangerBtn:disabled {
+  opacity: 0.55;
 }

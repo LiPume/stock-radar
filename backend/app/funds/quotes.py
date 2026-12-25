@@ -515,7 +515,7 @@ def fetch_official_fund_nav(fund_code: str, now: datetime | None = None) -> dict
     url = f"https://api.fund.eastmoney.com/f10/lsjz?fundCode={code}&pageIndex=1&pageSize=2"
     req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://fundf10.eastmoney.com/"})
     try:
-        with build_opener(NoKeyRedirect()).open(req, timeout=8) as resp:
+        with build_opener(NoKeyRedirect()).open(req, timeout=5) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         rows = (payload.get("Data") or {}).get("LSJZList") or []
         if rows:
@@ -549,7 +549,7 @@ def fetch_official_fund_nav(fund_code: str, now: datetime | None = None) -> dict
     ht_url = f"{base}/api/fund/performance/nav?{urlencode({'thscode': f'{code}.OF'})}"
     ht_req = Request(ht_url, headers={"X-api-key": key, "Accept": "application/json"})
     try:
-        with build_opener(NoKeyRedirect()).open(ht_req, timeout=8) as resp:
+        with build_opener(NoKeyRedirect()).open(ht_req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         items = (data.get("data") or {}).get("item") if isinstance(data, dict) and data.get("code") == 0 else None
         if isinstance(items, list) and items:
@@ -606,7 +606,7 @@ def fetch_fund_holdings(fund_code: str, now: datetime | None = None) -> dict | N
     url = f"{base}/api/fund/portfolio/holdings?{urlencode({'thscode': f'{code}.OF'})}"
     req = Request(url, headers={"X-api-key": key, "Accept": "application/json"})
     try:
-        with build_opener(NoKeyRedirect()).open(req, timeout=8) as resp:
+        with build_opener(NoKeyRedirect()).open(req, timeout=5) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except (HTTPError, URLError, OSError, HTTPException, ValueError):
         return None

@@ -125,40 +125,60 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export interface ApiOptions {
+  timeoutMs?: number
+  retries?: number
+}
+
+export async function api<T>(path: string, method = 'GET', body?: unknown, options?: ApiOptions): Promise<T> {
   if (!apiRoot) throw new ApiError(0, '管理者尚未连接 HTTPS 后端')
-  const controller = new AbortController()
-  const timer = window.setTimeout(() => controller.abort(), 18000)
-  try {
-    const headers: Record<string, string> = {}
-    if (body !== undefined) headers['Content-Type'] = 'application/json'
-    if (accessToken) headers.Authorization = 'Bearer ' + accessToken
-    const response = await fetch(apiRoot + path, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      cache: 'no-store',
-      credentials: 'omit',
-      redirect: 'error',
-      signal: controller.signal,
-    })
-    const envelope = await response.json().catch(() => null)
-    if (!response.ok) {
-      if (response.status === 401 && accessToken) {
-        setToken('')
-        window.dispatchEvent(new Event('session-expired'))
+  const timeoutMs = options?.timeoutMs ?? 18000
+  const maxAttempts = Math.max(1, (options?.retries ?? 0) + 1)
+  let lastError: ApiError | null = null
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs)
+    try {
+      const headers: Record<string, string> = {}
+      if (body !== undefined) headers['Content-Type'] = 'application/json'
+      if (accessToken) headers.Authorization = 'Bearer ' + accessToken
+      const response = await fetch(apiRoot + path, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        cache: 'no-store',
+        credentials: 'omit',
+        redirect: 'error',
+        signal: controller.signal,
+      })
+      const envelope = await response.json().catch(() => null)
+      if (!response.ok) {
+        if (response.status === 401 && accessToken) {
+          setToken('')
+          window.dispatchEvent(new Event('session-expired'))
+        }
+        const fallback = response.status === 429 ? '操作过于频繁，请稍后再试' : '请求失败'
+        throw new ApiError(response.status, envelope?.error?.message || fallback)
       }
-      const fallback = response.status === 429 ? '操作过于频繁，请稍后再试' : '请求失败'
-      throw new ApiError(response.status, envelope?.error?.message || fallback)
+      if (!envelope || !Object.hasOwn(envelope, 'data')) throw new ApiError(0, '后端响应格式异常')
+      return envelope.data as T
+    } catch (error) {
+      if (error instanceof ApiError) {
+        // Never retry client/server HTTP errors (4xx/5xx); only retry transient network/timeout stalls.
+        if (error.status > 0 || attempt >= maxAttempts) throw error
+        lastError = error
+      } else {
+        const isAbort = error instanceof DOMException && error.name === 'AbortError'
+        lastError = new ApiError(0, isAbort ? '请求超时，请检查网络后重试' : '未能连接后端，请检查网络后重试')
+        if (attempt >= maxAttempts) throw lastError
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 350))
+    } finally {
+      window.clearTimeout(timer)
     }
-    if (!envelope || !Object.hasOwn(envelope, 'data')) throw new ApiError(0, '后端响应格式异常')
-    return envelope.data as T
-  } catch (error) {
-    if (error instanceof ApiError) throw error
-    throw new ApiError(0, '未能连接后端，请检查网络后重试')
-  } finally {
-    window.clearTimeout(timer)
   }
+  throw lastError || new ApiError(0, '未能连接后端，请检查网络后重试')
 }
 
 export const numberText = (v: number | null | undefined) =>

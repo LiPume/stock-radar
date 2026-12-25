@@ -1014,6 +1014,134 @@ class FundApiIsolationTest(unittest.TestCase):
             finally:
                 svc.stop()
 
+    def test_parallel_refresh_empty_holdings_cache_and_pool_crud_dashboard(self) -> None:
+        """Parallel off-fund refresh avoids SQLite lock issues, caches empty QDII holdings for 1 day,
+        and pool rename/delete & single-item sync return fresh dashboards in a single round-trip."""
+        now_dt = datetime(2026, 12, 25, 14, 0, tzinfo=SHANGHAI)
+        holdings_calls: dict[str, int] = {}
+
+        def fake_nav(code: str, _now: datetime) -> dict:
+            return {
+                "fund_code": code,
+                "nav_date": "2026-12-24",
+                "unit_nav": 1.5,
+                "prev_nav": 1.48,
+                "change_pct": 1.35,
+                "provider": "eastmoney-nav",
+            }
+
+        def fake_holdings(code: str, _now: datetime) -> dict | None:
+            holdings_calls[code] = holdings_calls.get(code, 0) + 1
+            if code == "017436":
+                return None  # QDII US equity fund with no domestic holdings
+            return {
+                "fund_code": code,
+                "total_fund_ratio_pct": 92.0,
+                "holdings": [{"code": "562500.SH", "name": "机器人ETF", "ratio": 92.0, "kind": "fund"}],
+                "fetched_at": now_dt.isoformat(timespec="seconds"),
+            }
+
+        with TemporaryDirectory() as tmp:
+            stock_path = Path(tmp) / "stock.db"
+            fund_path = Path(tmp) / "fund.db"
+
+            def make_svc() -> FundService:
+                s = FundService(
+                    FundDB(f"sqlite:///{fund_path}"),
+                    nav_fetcher=fake_nav,
+                    holdings_fetcher=fake_holdings,
+                    clock=lambda: now_dt,
+                    scheduler_enabled=False,
+                )
+                s._uses_custom_quote_fetcher = False
+                return s
+
+            app = create_app(
+                f"sqlite:///{stock_path}",
+                self.hash,
+                IdleScanner,
+                fund_service_factory=make_svc,
+            )
+            with TestClient(app) as client:
+                svc = app.state.fund_service
+                with patch.object(
+                    svc,
+                    "quote_fetcher",
+                    side_effect=lambda syms, _now: {s: _quote(s, 1.0, 2.0) for s in syms},
+                ):
+                    reg = client.post(
+                        "/api/v1/funds/auth/register",
+                        json={"phone": "13900001234", "password": "pass", "nickname": "测试", "template": "blank"},
+                    )
+                    self.assertEqual(reg.status_code, 201)
+                    hdr = {"Authorization": f"Bearer {reg.json()['data']['access_token']}"}
+
+                    # Create two pools and verify response returns fresh dashboard directly
+                    p1 = client.post("/api/v1/funds/pools", headers=hdr, json={"name": "黄金", "total_budget": 2000})
+                    self.assertEqual(p1.status_code, 201)
+                    p1_id = p1.json()["data"]["id"]
+                    self.assertEqual(len(p1.json()["data"]["dashboard"]["pools"]), 1)
+
+                    p2 = client.post("/api/v1/funds/pools", headers=hdr, json={"name": "美股", "total_budget": 1250})
+                    self.assertEqual(p2.status_code, 201)
+                    p2_id = p2.json()["data"]["id"]
+                    self.assertEqual(len(p2.json()["data"]["dashboard"]["pools"]), 2)
+
+                    # Add 2 off-exchange funds (one normal + one empty-holdings QDII) + 1 transaction
+                    it1 = client.post(
+                        "/api/v1/funds/items",
+                        headers=hdr,
+                        json={"pool_id": p1_id, "name": "机器人联接", "asset_type": "OFF_FUND", "fund_code": "018345"},
+                    )
+                    self.assertEqual(it1.status_code, 201)
+                    it1_id = it1.json()["data"]["id"]
+                    it2 = client.post(
+                        "/api/v1/funds/items",
+                        headers=hdr,
+                        json={"pool_id": p2_id, "name": "纳斯达克联接", "asset_type": "OFF_FUND", "fund_code": "017436", "market": "HK"},
+                    )
+                    self.assertEqual(it2.status_code, 201)
+                    tx = client.post(
+                        f"/api/v1/funds/items/{it1_id}/transactions",
+                        headers=hdr,
+                        json={"direction": "BUY", "trade_date": "2026-12-20", "amount": 500},
+                    )
+                    self.assertEqual(tx.status_code, 201)
+
+                    # Refresh TWICE with force=True -> parallel fetch runs cleanly & empty holdings 017436 is cached!
+                    r1 = client.post("/api/v1/funds/refresh", headers=hdr)
+                    self.assertEqual(r1.status_code, 200)
+                    r2 = client.post("/api/v1/funds/refresh", headers=hdr)
+                    self.assertEqual(r2.status_code, 200)
+                    self.assertEqual(holdings_calls.get("018345"), 1)
+                    self.assertEqual(holdings_calls.get("017436"), 1)
+
+                    # Single-item sync returns fresh dashboard in 1 round-trip
+                    sy = client.post(
+                        f"/api/v1/funds/items/{it1_id}/sync",
+                        headers=hdr,
+                        json={"current_value": 1234.56, "cumulative_profit": -304.07, "aligned_to_today": True},
+                    )
+                    self.assertEqual(sy.status_code, 200)
+                    self.assertIn("dashboard", sy.json()["data"])
+                    self.assertEqual(sy.json()["data"]["dashboard"]["summary"]["total_value"], 1234.56)
+
+                    # Rename pool with non-100 budget -> returns updated dashboard directly
+                    ren = client.patch(
+                        f"/api/v1/funds/pools/{p2_id}",
+                        headers=hdr,
+                        json={"name": "美股科技", "total_budget": 1250.5},
+                    )
+                    self.assertEqual(ren.status_code, 200)
+                    names = [p["pool"]["name"] for p in ren.json()["data"]["dashboard"]["pools"]]
+                    self.assertIn("美股科技", names)
+
+                    # Delete pool WITH child items & transactions -> cascades cleanly & returns updated dashboard
+                    dl = client.delete(f"/api/v1/funds/pools/{p1_id}", headers=hdr)
+                    self.assertEqual(dl.status_code, 200)
+                    rem_ids = [p["pool"]["id"] for p in dl.json()["data"]["dashboard"]["pools"]]
+                    self.assertEqual(rem_ids, [p2_id])
+
 
 if __name__ == "__main__":
     unittest.main()

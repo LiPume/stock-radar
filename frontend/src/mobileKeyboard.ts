@@ -53,6 +53,8 @@ export function installMobileKeyboardGuard(): void {
   const root = document.documentElement
   let baselineHeight = window.innerHeight
   let blurTimer = 0
+  let freezeTimer = 0
+  let freezeCollapseUntil = 0
   let scrollTimers: number[] = []
   let kbOpen = false
 
@@ -63,6 +65,27 @@ export function installMobileKeyboardGuard(): void {
 
   function isNarrowViewport(): boolean {
     return window.innerWidth <= 760
+  }
+
+  function armActionTapGuard(event: Event) {
+    if (!isNarrowViewport()) return
+    if (!isEditable(document.activeElement)) return
+    const target = event.target instanceof Element ? event.target : null
+    if (!target) return
+    // Tapping a submit/delete/action button inside an open sheet while the soft keyboard is up
+    // fires blur -> viewport resize BEFORE click completes. Freeze bottom-inset collapse briefly
+    // so the button never slides away under the user's finger.
+    const actionBtn = target.closest('.van-popup button, .van-popup [role="button"], .van-dialog button')
+    if (actionBtn) {
+      freezeCollapseUntil = Date.now() + 420
+      window.clearTimeout(freezeTimer)
+      freezeTimer = window.setTimeout(() => {
+        if (!isEditable(document.activeElement)) {
+          root.classList.remove('kb-input-focused')
+        }
+        syncMetrics()
+      }, 440)
+    }
   }
 
   function scrollFocusedIntoView(target: HTMLElement) {
@@ -120,7 +143,12 @@ export function installMobileKeyboardGuard(): void {
 
     const kbInset = vv ? Math.max(0, Math.round(window.innerHeight - vvHeight - vvOffsetTop)) : 0
     const layoutShrank = window.innerHeight < baselineHeight - 120
-    kbOpen = isNarrowViewport() && (kbInset > 80 || layoutShrank)
+    const nextKbOpen = isNarrowViewport() && (kbInset > 80 || layoutShrank)
+
+    if (!nextKbOpen && kbOpen && Date.now() < freezeCollapseUntil) {
+      return
+    }
+    kbOpen = nextKbOpen
 
     root.style.setProperty('--kb-inset', `${kbInset > 80 && isNarrowViewport() ? kbInset : 0}px`)
     root.style.setProperty('--vv-height', `${vvHeight}px`)
@@ -130,6 +158,9 @@ export function installMobileKeyboardGuard(): void {
       scrollFocusedIntoView(document.activeElement)
     }
   }
+
+  document.addEventListener('pointerdown', armActionTapGuard, true)
+  document.addEventListener('touchstart', armActionTapGuard, { capture: true, passive: true })
 
   document.addEventListener('focusin', (event) => {
     window.clearTimeout(blurTimer)
@@ -144,12 +175,13 @@ export function installMobileKeyboardGuard(): void {
 
   document.addEventListener('focusout', () => {
     clearScrollTimers()
+    const delay = Math.max(160, freezeCollapseUntil - Date.now() + 20)
     blurTimer = window.setTimeout(() => {
       if (!isEditable(document.activeElement)) {
         root.classList.remove('kb-input-focused')
         syncMetrics()
       }
-    }, 160)
+    }, delay)
   })
 
   window.addEventListener('resize', syncMetrics)

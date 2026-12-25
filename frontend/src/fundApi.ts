@@ -331,17 +331,21 @@ export const fundApi = {
   lookup: (q: string) => api<LookupAssetItem[]>(`/funds/lookup?q=${encodeURIComponent(q)}`),
   exportData: () => api<Record<string, unknown>>('/funds/account/export'),
   deleteAccount: (password: string) => api('/funds/account/delete', 'POST', { password }),
-  dashboard: () => api<FundDashboardData>('/funds/dashboard'),
-  refresh: () => api<FundDashboardData>('/funds/refresh', 'POST'),
+  dashboard: () => api<FundDashboardData>('/funds/dashboard', 'GET', undefined, { timeoutMs: 12000, retries: 1 }),
+  refresh: () => api<FundDashboardData>('/funds/refresh', 'POST', undefined, { timeoutMs: 20000 }),
   sendReport: () => api<{ report: FundReportRecord; delivery: FundDeliveryRecord | null }>('/funds/report/send', 'POST'),
   testNotification: () => api<FundDeliveryRecord>('/funds/notifications/test', 'POST'),
-  history: (limit = 20) => api<FundHistoryData>(`/funds/history?limit=${limit}`),
-  createPool: (body: Record<string, unknown>) => api('/funds/pools', 'POST', body),
-  patchPool: (id: number, body: Record<string, unknown>) => api(`/funds/pools/${id}`, 'PATCH', body),
-  deletePool: (id: number) => api(`/funds/pools/${id}`, 'DELETE'),
-  createItem: (body: Record<string, unknown>) => api('/funds/items', 'POST', body),
-  patchItem: (id: number, body: Record<string, unknown>) => api(`/funds/items/${id}`, 'PATCH', body),
-  deleteItem: (id: number) => api(`/funds/items/${id}`, 'DELETE'),
+  history: (limit = 20) => api<FundHistoryData>(`/funds/history?limit=${limit}`, 'GET', undefined, { timeoutMs: 12000, retries: 1 }),
+  createPool: (body: Record<string, unknown>) =>
+    api<{ id: number; dashboard?: FundDashboardData }>('/funds/pools', 'POST', body, { timeoutMs: 12000 }),
+  patchPool: (id: number, body: Record<string, unknown>) =>
+    api<{ id: number; dashboard?: FundDashboardData }>(`/funds/pools/${id}`, 'PATCH', body, { timeoutMs: 10000, retries: 1 }),
+  deletePool: (id: number) =>
+    api<{ id: number; dashboard?: FundDashboardData }>(`/funds/pools/${id}`, 'DELETE', undefined, { timeoutMs: 12000 }),
+  createItem: (body: Record<string, unknown>) => api('/funds/items', 'POST', body, { timeoutMs: 12000 }),
+  patchItem: (id: number, body: Record<string, unknown>) =>
+    api(`/funds/items/${id}`, 'PATCH', body, { timeoutMs: 10000, retries: 1 }),
+  deleteItem: (id: number) => api(`/funds/items/${id}`, 'DELETE', undefined, { timeoutMs: 12000 }),
   syncItem: (
     id: number,
     body: {
@@ -351,17 +355,28 @@ export const fundApi = {
       aligned_to_today?: boolean
       settled_date?: string
     },
-  ) => api(`/funds/items/${id}/sync`, 'POST', body),
+  ) =>
+    api<{ id: number; dashboard?: FundDashboardData }>(`/funds/items/${id}/sync`, 'POST', body, {
+      timeoutMs: 10000,
+      retries: 1,
+    }),
   calibratePositions: (body: {
     aligned_to_today: boolean
     settled_date?: string
     items: { item_id: number; current_value: number; cumulative_profit: number; today_profit?: number | null }[]
-  }) => api<{ updated: number; settled_date: string; dashboard: FundDashboardData }>('/funds/positions/calibrate', 'POST', body),
-  addTx: (itemId: number, body: Record<string, unknown>) => api(`/funds/items/${itemId}/transactions`, 'POST', body),
-  patchTx: (txId: number, body: Record<string, unknown>) => api(`/funds/transactions/${txId}`, 'PATCH', body),
+  }) =>
+    api<{ updated: number; settled_date: string; dashboard: FundDashboardData }>('/funds/positions/calibrate', 'POST', body, {
+      timeoutMs: 10000,
+      retries: 1,
+    }),
+  addTx: (itemId: number, body: Record<string, unknown>) =>
+    api(`/funds/items/${itemId}/transactions`, 'POST', body, { timeoutMs: 12000 }),
+  patchTx: (txId: number, body: Record<string, unknown>) =>
+    api(`/funds/transactions/${txId}`, 'PATCH', body, { timeoutMs: 10000, retries: 1 }),
   deleteTx: (txId: number, adjustValue = false) =>
-    api(`/funds/transactions/${txId}?adjust_value=${adjustValue ? 'true' : 'false'}`, 'DELETE'),
-  updateSettings: (body: FundSettings) => api<FundSettings>('/funds/settings', 'PUT', body),
+    api(`/funds/transactions/${txId}?adjust_value=${adjustValue ? 'true' : 'false'}`, 'DELETE', undefined, { timeoutMs: 12000 }),
+  updateSettings: (body: FundSettings) =>
+    api<FundSettings>('/funds/settings', 'PUT', body, { timeoutMs: 10000, retries: 1 }),
 }
 
 export function money(v: number | null | undefined): string {

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta
 import hashlib
 import os
@@ -579,7 +580,11 @@ class FundService:
                     age_days = (now - datetime.fromisoformat(cached.fetched_at)).total_seconds() / 86400.0
                 except ValueError:
                     age_days = 999
-                if 0 <= age_days < HOLDINGS_CACHE_TTL_DAYS:
+                # Cache populated holdings for 7 days; cache empty (e.g. QDII US equity) for 1 day to avoid repeat hits
+                ttl = HOLDINGS_CACHE_TTL_DAYS if (cached.holdings_json or []) else 1.0
+                if 0 <= age_days < ttl:
+                    if not (cached.holdings_json or []):
+                        return None
                     return {
                         "fund_code": cached.fund_code,
                         "total_fund_ratio_pct": cached.total_fund_ratio_pct,
@@ -590,18 +595,21 @@ class FundService:
                     }
 
         fresh = self.holdings_fetcher(fund_code, now)
-        if fresh and fresh.get("holdings"):
-            with self.db.sessions.begin() as session:
-                row = session.get(FundHoldingsCache, fund_code)
-                if row is None:
-                    row = FundHoldingsCache(fund_code=fund_code)
-                    session.add(row)
+        with self.db.sessions.begin() as session:
+            row = session.get(FundHoldingsCache, fund_code)
+            if row is None:
+                row = FundHoldingsCache(fund_code=fund_code)
+                session.add(row)
+            if fresh and fresh.get("holdings"):
                 row.total_fund_ratio_pct = fresh.get("total_fund_ratio_pct")
                 row.total_stock_ratio_pct = fresh.get("total_stock_ratio_pct")
                 row.stock_ratio_pct = fresh.get("stock_ratio_pct")
                 row.holdings_json = fresh.get("holdings") or []
                 row.fetched_at = fresh.get("fetched_at") or now.isoformat(timespec="seconds")
-        return fresh
+            else:
+                row.holdings_json = []
+                row.fetched_at = now.isoformat(timespec="seconds")
+        return fresh if (fresh and fresh.get("holdings")) else None
 
     def _refresh_items(self, items: list[FundItem], now: datetime, *, force: bool = False) -> None:
         if not items:
@@ -673,27 +681,91 @@ class FundService:
             if not off_fund_meta and not exchange_symbols:
                 return
 
-            # Step 1: Fetch official NAV & cached holdings for due OFF_FUND items
+            # Step 1: Read cached holdings on the main thread, then fetch NAV & missing holdings in parallel
+            # (strictly no SQLite writes inside ThreadPoolExecutor workers to avoid lock contention).
             nav_by_code: dict[str, dict | None] = {}
             holdings_by_code: dict[str, dict | None] = {}
+            fresh_holdings_to_cache: dict[str, dict | None] = {}
             pre_open_or_holiday = (not is_trading) or (now_min < 9 * 60 + 30)
 
-            for fcode, it in off_fund_meta.items():
+            cached_holdings_valid: dict[str, dict | None] = {}
+            if off_fund_meta:
+                with self.db.sessions() as session:
+                    rows = session.scalars(
+                        select(FundHoldingsCache).where(FundHoldingsCache.fund_code.in_(list(off_fund_meta.keys())))
+                    ).all()
+                    for cached in rows:
+                        try:
+                            age_days = (local_now - datetime.fromisoformat(cached.fetched_at)).total_seconds() / 86400.0
+                        except ValueError:
+                            age_days = 999
+                        ttl = HOLDINGS_CACHE_TTL_DAYS if (cached.holdings_json or []) else 1.0
+                        if 0 <= age_days < ttl:
+                            if cached.holdings_json:
+                                cached_holdings_valid[cached.fund_code] = {
+                                    "fund_code": cached.fund_code,
+                                    "total_fund_ratio_pct": cached.total_fund_ratio_pct,
+                                    "total_stock_ratio_pct": cached.total_stock_ratio_pct,
+                                    "stock_ratio_pct": cached.stock_ratio_pct,
+                                    "holdings": cached.holdings_json,
+                                    "fetched_at": cached.fetched_at,
+                                }
+                            else:
+                                cached_holdings_valid[cached.fund_code] = None
+
+            def _fetch_one_off_fund(fcode: str) -> tuple[str, dict | None, dict | None, bool]:
                 nav = self.nav_fetcher(fcode, local_now)
-                nav_by_code[fcode] = nav
                 has_final_nav = bool(
                     nav
                     and nav.get("unit_nav")
                     and (nav.get("nav_date") == today_str or pre_open_or_holiday)
                 )
                 if has_final_nav:
-                    holdings_by_code[fcode] = None
+                    return fcode, nav, None, False
+                if fcode in cached_holdings_valid:
+                    return fcode, nav, cached_holdings_valid[fcode], False
+                fresh = self.holdings_fetcher(fcode, local_now)
+                valid_fresh = fresh if (fresh and fresh.get("holdings")) else None
+                return fcode, nav, valid_fresh, True
+
+            if len(off_fund_meta) <= 1:
+                for fcode in off_fund_meta:
+                    code_k, nav_v, hold_v, fetched_new = _fetch_one_off_fund(fcode)
+                    nav_by_code[code_k] = nav_v
+                    holdings_by_code[code_k] = hold_v
+                    if fetched_new:
+                        fresh_holdings_to_cache[code_k] = hold_v
+            else:
+                with ThreadPoolExecutor(max_workers=min(6, len(off_fund_meta))) as pool:
+                    for code_k, nav_v, hold_v, fetched_new in pool.map(_fetch_one_off_fund, list(off_fund_meta.keys())):
+                        nav_by_code[code_k] = nav_v
+                        holdings_by_code[code_k] = hold_v
+                        if fetched_new:
+                            fresh_holdings_to_cache[code_k] = hold_v
+
+            if fresh_holdings_to_cache:
+                stamp = local_now.isoformat(timespec="seconds")
+                with self.db.sessions.begin() as session:
+                    for fcode, fresh in fresh_holdings_to_cache.items():
+                        row = session.get(FundHoldingsCache, fcode)
+                        if row is None:
+                            row = FundHoldingsCache(fund_code=fcode)
+                            session.add(row)
+                        if fresh and fresh.get("holdings"):
+                            row.total_fund_ratio_pct = fresh.get("total_fund_ratio_pct")
+                            row.total_stock_ratio_pct = fresh.get("total_stock_ratio_pct")
+                            row.stock_ratio_pct = fresh.get("stock_ratio_pct")
+                            row.holdings_json = fresh.get("holdings") or []
+                            row.fetched_at = fresh.get("fetched_at") or stamp
+                        else:
+                            row.holdings_json = []
+                            row.fetched_at = stamp
+
+            for fcode, it in off_fund_meta.items():
+                nav = nav_by_code.get(fcode)
+                if nav and nav.get("unit_nav") and (nav.get("nav_date") == today_str or pre_open_or_holiday):
                     continue
-
-                h = self._get_or_fetch_holdings(fcode, local_now)
-                holdings_by_code[fcode] = h
-
-                # Collect underlying exchange symbols needed for intraday penetration
+                h = holdings_by_code.get(fcode)
                 mkt = (it.market or "CN").upper()
                 if mkt == "HK":
                     hk_idx = infer_hk_index_for_fund(it.name, it.proxy_etf_code)
@@ -1263,6 +1335,14 @@ class FundService:
             pool = session.scalar(select(FundPool).where(FundPool.id == pool_id, FundPool.user_id == uid))
             if pool is None:
                 return False
+            # Explicitly clear child transactions & items before deleting pool so deletion
+            # always succeeds cleanly even on migrated SQLite schemas.
+            item_ids = list(session.scalars(select(FundItem.id).where(FundItem.pool_id == pool.id)).all())
+            if item_ids:
+                for tx in session.scalars(select(FundTransaction).where(FundTransaction.fund_item_id.in_(item_ids))).all():
+                    session.delete(tx)
+                for it in session.scalars(select(FundItem).where(FundItem.id.in_(item_ids))).all():
+                    session.delete(it)
             session.delete(pool)
             return True
 
@@ -1447,7 +1527,9 @@ class FundService:
                 )
             item.synced_at = now
             item.updated_at = now
-            return self._row_dict(item)
+            row_out = self._row_dict(item)
+        row_out["dashboard"] = self.dashboard(user_id=uid)
+        return row_out
 
     def calibrate_positions(
         self,

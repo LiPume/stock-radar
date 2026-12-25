@@ -308,6 +308,7 @@ def create_fund_router(require_fund_user, envelope) -> APIRouter:
             row = svc(request).create_pool(payload.model_dump(), user_id=user_id)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
+        row["dashboard"] = svc(request).dashboard(user_id=user_id)
         return envelope(request, row)
 
     @authed.patch("/pools/{pool_id}")
@@ -323,6 +324,7 @@ def create_fund_router(require_fund_user, envelope) -> APIRouter:
             raise HTTPException(422, str(exc)) from None
         if row is None:
             raise HTTPException(404, "未找到该方向池")
+        row["dashboard"] = svc(request).dashboard(user_id=user_id)
         return envelope(request, row)
 
     @authed.delete("/pools/{pool_id}")
@@ -333,7 +335,7 @@ def create_fund_router(require_fund_user, envelope) -> APIRouter:
     ):
         if not svc(request).delete_pool(pool_id, user_id=user_id):
             raise HTTPException(404, "未找到该方向池")
-        return envelope(request, {"id": pool_id})
+        return envelope(request, {"id": pool_id, "dashboard": svc(request).dashboard(user_id=user_id)})
 
     @authed.post("/items", status_code=201)
     def create_item(

@@ -31,6 +31,7 @@ const refreshing = ref(false)
 const sending = ref(false)
 const busy = ref(false)
 const error = ref('')
+const modalError = ref('')
 const note = ref('')
 const data = ref<FundDashboardData | null>(null)
 const history = ref<FundHistoryData | null>(null)
@@ -54,7 +55,7 @@ const txForm = reactive({
   trade_date: '',
   before_cutoff: true,
   confirm_date: '',
-  amount: 0,
+  amount: 0 as string | number,
   min_hold_days: 7,
   note: '',
   update_value: true,
@@ -63,9 +64,9 @@ const txForm = reactive({
 const syncOpen = ref(false)
 const syncItemRef = ref<FundItemView | null>(null)
 const syncForm = reactive({
-  current_value: 0,
-  cumulative_profit: 0,
-  today_profit: '' as string | number,
+  current_value: '0',
+  cumulative_profit: '0',
+  today_profit: '',
   aligned_to_today: true,
 })
 
@@ -78,9 +79,9 @@ const calibrateRows = ref<
     name: string
     code: string
     settled_date: string | null
-    current_value: number
-    cumulative_profit: number
-    today_profit: string | number
+    current_value: string
+    cumulative_profit: string
+    today_profit: string
   }[]
 >([])
 
@@ -113,15 +114,15 @@ const poolEditing = ref<FundPoolView | null>(null)
 const showRuleEditor = ref(false)
 const poolForm = reactive({
   name: '',
-  total_budget: 2000,
-  total_layers: 10,
-  max_buy_layers: 8,
-  safe_min_layers: 2,
-  safe_max_layers: 3,
-  daily_target_layers: 5,
-  profit_take_ratio: 0.25,
-  profit_warn_ratio: 0.225,
-  base_layers: 1,
+  total_budget: 2000 as string | number,
+  total_layers: 10 as string | number,
+  max_buy_layers: 8 as string | number,
+  safe_min_layers: 2 as string | number,
+  safe_max_layers: 3 as string | number,
+  daily_target_layers: 5 as string | number,
+  profit_take_ratio: 0.25 as string | number,
+  profit_warn_ratio: 0.225 as string | number,
+  base_layers: 1 as string | number,
   notes: '',
   enabled: true,
 })
@@ -498,6 +499,7 @@ async function openHistory() {
 
 // Transaction modal
 function openNewTx(pool: FundPoolView, item: FundItemView, direction: 'BUY' | 'SELL') {
+  modalError.value = ''
   txPool.value = pool
   txItem.value = item
   txEditing.value = null
@@ -521,6 +523,7 @@ function openNewTx(pool: FundPoolView, item: FundItemView, direction: 'BUY' | 'S
 }
 
 function openEditTx(pool: FundPoolView, item: FundItemView, tx: FundTx) {
+  modalError.value = ''
   txPool.value = pool
   txItem.value = item
   txEditing.value = tx
@@ -551,6 +554,16 @@ function quickSellFraction(frac: number, label: string) {
 
 async function saveTx() {
   if (!txItem.value || busy.value) return
+  modalError.value = ''
+  const amt = parseRequiredNum(txForm.amount)
+  if (amt == null || amt <= 0) {
+    modalError.value = '金额请填写大于 0 的数字'
+    return
+  }
+  if (!txForm.trade_date) {
+    modalError.value = '请选择下单日期'
+    return
+  }
   busy.value = true
   error.value = ''
   try {
@@ -559,7 +572,7 @@ async function saveTx() {
         trade_date: txForm.trade_date,
         before_cutoff: txForm.before_cutoff,
         confirm_date: txForm.confirm_date || undefined,
-        amount: txForm.amount,
+        amount: amt,
         min_hold_days: txForm.min_hold_days,
         note: txForm.note,
         update_value: txForm.update_value,
@@ -571,7 +584,7 @@ async function saveTx() {
         trade_date: txForm.trade_date,
         before_cutoff: txForm.before_cutoff,
         confirm_date: txForm.confirm_date || undefined,
-        amount: txForm.amount,
+        amount: amt,
         min_hold_days: txForm.min_hold_days,
         note: txForm.note,
         update_value: txForm.update_value,
@@ -581,7 +594,7 @@ async function saveTx() {
     txOpen.value = false
     await load(false)
   } catch (e) {
-    error.value = (e as Error).message
+    modalError.value = (e as Error).message
   } finally {
     busy.value = false
   }
@@ -607,10 +620,27 @@ async function removeTx(tx: FundTx) {
   }
 }
 
-function parseOptionalNum(val: string | number): number | null {
-  if (val === '' || val == null) return null
-  const n = Number(val)
+function normalizeNumStr(val: string | number | null | undefined): string {
+  return String(val ?? '')
+    .trim()
+    .replace(/[－—–]/g, '-')
+    .replace(/＋/g, '+')
+    .replace(/[,，\s¥￥]/g, '')
+    .replace(/。/g, '.')
+}
+
+function parseRequiredNum(val: string | number | null | undefined): number | null {
+  const clean = normalizeNumStr(val)
+  if (!clean) return null
+  const n = Number(clean)
   return Number.isFinite(n) ? n : null
+}
+
+function parseOptionalNum(val: string | number | null | undefined): { ok: boolean; value: number | null } {
+  const clean = normalizeNumStr(val)
+  if (!clean) return { ok: true, value: null }
+  const n = Number(clean)
+  return Number.isFinite(n) ? { ok: true, value: n } : { ok: false, value: null }
 }
 
 function poolDisplayPct(entry: FundPoolView): number | null {
@@ -620,30 +650,51 @@ function poolDisplayPct(entry: FundPoolView): number | null {
 
 // Sync single item & batch calibrate all positions
 function openSync(item: FundItemView) {
+  modalError.value = ''
   syncItemRef.value = item
-  syncForm.current_value = item.current_value
-  syncForm.cumulative_profit = item.cumulative_profit
-  syncForm.today_profit = item.settled_today_profit != null ? item.settled_today_profit : ''
+  syncForm.current_value = String(item.current_value)
+  syncForm.cumulative_profit = String(item.cumulative_profit)
+  syncForm.today_profit = item.settled_today_profit != null ? String(item.settled_today_profit) : ''
   syncForm.aligned_to_today = isClosed.value || hasTodayOfficialNav.value || Boolean(item.settled_today)
   syncOpen.value = true
 }
 
 async function saveSync() {
   if (!syncItemRef.value || busy.value) return
+  modalError.value = ''
+  const curVal = parseRequiredNum(syncForm.current_value)
+  if (curVal == null || curVal < 0) {
+    modalError.value = '当前持有金额请填写 ≥ 0 的数字'
+    return
+  }
+  const cumProfit = parseRequiredNum(syncForm.cumulative_profit)
+  if (cumProfit == null) {
+    modalError.value = '持有收益请填写有效数字（亏损请填负数，如 -304.07）'
+    return
+  }
+  const todayParsed = syncForm.aligned_to_today ? parseOptionalNum(syncForm.today_profit) : { ok: true, value: null }
+  if (!todayParsed.ok) {
+    modalError.value = '今日收益格式不正确（可留空自动算）'
+    return
+  }
   busy.value = true
   error.value = ''
   try {
-    await fundApi.syncItem(syncItemRef.value.id, {
-      current_value: syncForm.current_value,
-      cumulative_profit: syncForm.cumulative_profit,
-      today_profit: syncForm.aligned_to_today ? parseOptionalNum(syncForm.today_profit) : null,
+    const res = await fundApi.syncItem(syncItemRef.value.id, {
+      current_value: curVal,
+      cumulative_profit: cumProfit,
+      today_profit: todayParsed.value,
       aligned_to_today: syncForm.aligned_to_today,
     })
+    if (res.dashboard) {
+      data.value = res.dashboard
+    } else {
+      await load(false)
+    }
     syncOpen.value = false
     note.value = syncForm.aligned_to_today ? '已对齐今日持仓，次日起自动复利滚算' : '已按昨日基数校对持仓'
-    await load(false)
   } catch (e) {
-    error.value = (e as Error).message
+    modalError.value = (e as Error).message
   } finally {
     busy.value = false
   }
@@ -651,6 +702,7 @@ async function saveSync() {
 
 function openCalibrate() {
   if (!data.value) return
+  modalError.value = ''
   const rows: typeof calibrateRows.value = []
   for (const p of data.value.pools) {
     for (const it of p.items) {
@@ -661,9 +713,9 @@ function openCalibrate() {
         name: it.name,
         code: it.fund_code || it.proxy_etf_code.split('.')[0],
         settled_date: it.settled_date ?? null,
-        current_value: it.current_value,
-        cumulative_profit: it.cumulative_profit,
-        today_profit: it.settled_today_profit != null ? it.settled_today_profit : '',
+        current_value: String(it.current_value),
+        cumulative_profit: String(it.cumulative_profit),
+        today_profit: it.settled_today_profit != null ? String(it.settled_today_profit) : '',
       })
     }
   }
@@ -674,23 +726,43 @@ function openCalibrate() {
 
 async function saveCalibrate() {
   if (busy.value || !calibrateRows.value.length) return
+  modalError.value = ''
+  const payloadItems: { item_id: number; current_value: number; cumulative_profit: number; today_profit?: number | null }[] = []
+  for (const r of calibrateRows.value) {
+    const curVal = parseRequiredNum(r.current_value)
+    if (curVal == null || curVal < 0) {
+      modalError.value = `「${r.name}」持有金额请填写 ≥ 0 的数字`
+      return
+    }
+    const cumProfit = parseRequiredNum(r.cumulative_profit)
+    if (cumProfit == null) {
+      modalError.value = `「${r.name}」持有收益请填写有效数字（亏损填负数）`
+      return
+    }
+    const tp = calibrateAlignedToday.value ? parseOptionalNum(r.today_profit) : { ok: true, value: null }
+    if (!tp.ok) {
+      modalError.value = `「${r.name}」今日收益格式不正确（可留空自动算）`
+      return
+    }
+    payloadItems.push({
+      item_id: r.item_id,
+      current_value: curVal,
+      cumulative_profit: cumProfit,
+      today_profit: tp.value,
+    })
+  }
   busy.value = true
   error.value = ''
   try {
     const res = await fundApi.calibratePositions({
       aligned_to_today: calibrateAlignedToday.value,
-      items: calibrateRows.value.map((r) => ({
-        item_id: r.item_id,
-        current_value: Number(r.current_value) || 0,
-        cumulative_profit: Number(r.cumulative_profit) || 0,
-        today_profit: calibrateAlignedToday.value ? parseOptionalNum(r.today_profit) : null,
-      })),
+      items: payloadItems,
     })
     data.value = res.dashboard
     calibrateOpen.value = false
     note.value = `已对齐 ${res.updated} 只标的至 ${res.settled_date.slice(5)}，次日起自动复利滚算`
   } catch (e) {
-    error.value = (e as Error).message
+    modalError.value = (e as Error).message
   } finally {
     busy.value = false
   }
@@ -698,6 +770,7 @@ async function saveCalibrate() {
 
 // Item modal & instant multi-asset lookup
 function openItemModal(poolId: number, item: FundItemView | null) {
+  modalError.value = ''
   itemEditing.value = item
   lookupQuery.value = ''
   lookupHits.value = []
@@ -784,12 +857,25 @@ function applyLookupHit(hit: LookupAssetItem) {
 
 async function saveItem() {
   if (busy.value) return
+  modalError.value = ''
+  if (!itemForm.name.trim()) {
+    modalError.value = '请填写标的名称'
+    return
+  }
+  if (itemForm.asset_type === 'OFF_FUND' && !itemForm.fund_code.trim() && !itemForm.proxy_etf_code.trim()) {
+    modalError.value = '场外基金请填写 6 位基金代码（或兜底 ETF 代码）'
+    return
+  }
+  if (itemForm.asset_type !== 'OFF_FUND' && !itemForm.proxy_etf_code.trim()) {
+    modalError.value = '请填写证券/ETF 代码'
+    return
+  }
   busy.value = true
   error.value = ''
   try {
     const payload: Record<string, unknown> = {
       pool_id: itemForm.pool_id,
-      name: itemForm.name,
+      name: itemForm.name.trim(),
       asset_type: itemForm.asset_type,
       market: itemForm.market,
       confirm_days: itemForm.confirm_days,
@@ -816,30 +902,35 @@ async function saveItem() {
     itemOpen.value = false
     await load(true)
   } catch (e) {
-    error.value = (e as Error).message
+    modalError.value = (e as Error).message
   } finally {
     busy.value = false
   }
 }
 
 async function removeItem(item: FundItemView) {
+  if (busy.value) return
   try {
     await showConfirmDialog({
-      title: '删除基金',
-      message: `移除「${item.name}」？`,
+      title: '删除标的',
+      message: `移除「${item.name}」及下属交易记录？`,
       confirmButtonText: '删除',
       cancelButtonText: '取消',
     })
   } catch {
     return
   }
+  busy.value = true
+  modalError.value = ''
   try {
     await fundApi.deleteItem(item.id)
     itemOpen.value = false
-    note.value = '已移除'
+    note.value = '已移除标的'
     await load(false)
   } catch (e) {
-    error.value = (e as Error).message
+    modalError.value = (e as Error).message
+  } finally {
+    busy.value = false
   }
 }
 
@@ -853,9 +944,10 @@ async function ensurePresets() {
   }
 }
 
-function openPoolModal(p: FundPoolView | null) {
+function openPoolModal(p: FundPoolView | null, expandRules = false) {
+  modalError.value = ''
   poolEditing.value = p
-  showRuleEditor.value = false
+  showRuleEditor.value = expandRules
   Object.assign(poolForm, {
     name: p?.pool.name ?? '',
     total_budget: p?.pool.total_budget ?? 2000,
@@ -903,6 +995,43 @@ function removeSellTier(idx: number) {
 
 async function savePool() {
   if (busy.value) return
+  modalError.value = ''
+  const name = poolForm.name.trim()
+  if (!name) {
+    modalError.value = '请填写方向名称'
+    return
+  }
+  const totalBudget = parseRequiredNum(poolForm.total_budget)
+  if (totalBudget == null || totalBudget <= 0) {
+    modalError.value = '满仓预算请填写大于 0 的金额'
+    return
+  }
+  const totalLayers = Math.round(parseRequiredNum(poolForm.total_layers) ?? 0)
+  if (totalLayers < 1 || totalLayers > 100) {
+    modalError.value = '总层数请在 1 ~ 100 之间'
+    return
+  }
+  const maxBuyLayers = parseRequiredNum(poolForm.max_buy_layers)
+  const safeMinLayers = parseRequiredNum(poolForm.safe_min_layers)
+  const dailyTargetLayers = parseRequiredNum(poolForm.daily_target_layers)
+  const profitTakeRatio = parseRequiredNum(poolForm.profit_take_ratio)
+  if (maxBuyLayers == null || maxBuyLayers <= 0 || maxBuyLayers > 100) {
+    modalError.value = '加仓上限层数请填写大于 0 的数字'
+    return
+  }
+  if (safeMinLayers == null || safeMinLayers < 0 || safeMinLayers > 100) {
+    modalError.value = '安全仓下限层数请填写 ≥ 0 的数字'
+    return
+  }
+  if (dailyTargetLayers == null || dailyTargetLayers < 0 || dailyTargetLayers > 100) {
+    modalError.value = '日常仓层数请填写 ≥ 0 的数字'
+    return
+  }
+  if (profitTakeRatio == null || profitTakeRatio <= 0 || profitTakeRatio > 10) {
+    modalError.value = '保收益比例请填写如 0.25（代表 25%）'
+    return
+  }
+
   busy.value = true
   error.value = ''
   try {
@@ -924,52 +1053,90 @@ async function savePool() {
         label: t.label || '',
       })),
     }
-    const payload = { ...poolForm, rules: cleanRules }
+    const payload = {
+      name,
+      total_budget: totalBudget,
+      total_layers: totalLayers,
+      max_buy_layers: maxBuyLayers,
+      safe_min_layers: safeMinLayers,
+      safe_max_layers: Math.max(safeMinLayers, Number(poolForm.safe_max_layers) || safeMinLayers + 1),
+      daily_target_layers: dailyTargetLayers,
+      profit_take_ratio: profitTakeRatio,
+      profit_warn_ratio: Number((profitTakeRatio * 0.9).toFixed(4)),
+      base_layers: Number(poolForm.base_layers) || 1,
+      notes: poolForm.notes,
+      enabled: poolForm.enabled,
+      rules: cleanRules,
+    }
     if (poolEditing.value) {
-      await fundApi.patchPool(poolEditing.value.pool.id, payload)
-      note.value = '方向与纪律规则已更新'
+      const res = await fundApi.patchPool(poolEditing.value.pool.id, payload)
+      if (res.dashboard) {
+        data.value = res.dashboard
+      } else {
+        await load(false)
+      }
+      poolOpen.value = false
+      note.value = `已保存「${poolShortName(name)}」`
     } else {
-      await fundApi.createPool(payload)
-      note.value = '已新增方向'
-      await load(false)
+      const res = await fundApi.createPool(payload)
+      if (res.dashboard) {
+        data.value = res.dashboard
+      } else {
+        await load(false)
+      }
+      poolOpen.value = false
+      note.value = `已新增方向「${poolShortName(name)}」`
       await nextTick()
       if (data.value) selectCard(data.value.pools.length - 1)
-      poolOpen.value = false
-      return
     }
-    poolOpen.value = false
-    await load(false)
   } catch (e) {
-    error.value = (e as Error).message
+    modalError.value = (e as Error).message
   } finally {
     busy.value = false
   }
 }
 
 async function removePool(p: FundPoolView) {
+  if (busy.value) return
   try {
     await showConfirmDialog({
       title: '删除方向',
-      message: `删除「${p.pool.name}」及下属基金记录？`,
-      confirmButtonText: '删除',
+      message: p.items.length
+        ? `确认删除「${p.pool.name}」及下属 ${p.items.length} 只标的与记录？删除后不可恢复。`
+        : `确认删除空方向「${p.pool.name}」？`,
+      confirmButtonText: '确认删除',
+      confirmButtonColor: '#dc2626',
       cancelButtonText: '取消',
     })
   } catch {
     return
   }
+  busy.value = true
+  modalError.value = ''
   try {
-    await fundApi.deletePool(p.pool.id)
+    const res = await fundApi.deletePool(p.pool.id)
+    if (res.dashboard) {
+      data.value = res.dashboard
+    } else {
+      await load(false)
+    }
+    const len = data.value?.pools.length ?? 0
+    if (activeIndex.value >= len) {
+      activeIndex.value = Math.max(0, len - 1)
+    }
     poolOpen.value = false
-    note.value = '已删除方向'
-    await load(false)
+    note.value = `已删除方向「${poolShortName(p.pool.name)}」`
   } catch (e) {
-    error.value = (e as Error).message
+    modalError.value = (e as Error).message
+  } finally {
+    busy.value = false
   }
 }
 
 // Settings, WeChat SendKey, Password & Privacy Export/Delete
 function openSettings() {
   if (!data.value) return
+  modalError.value = ''
   Object.assign(settingsForm, data.value.settings)
   sendkeyInput.value = ''
   showWechatGuide.value = !data.value.status.sendkey_configured
@@ -982,6 +1149,7 @@ function openSettings() {
 
 async function saveSendkey() {
   if (busy.value) return
+  modalError.value = ''
   busy.value = true
   error.value = ''
   try {
@@ -990,7 +1158,7 @@ async function saveSendkey() {
     note.value = '个人微信 SendKey 已加密保存'
     await load(false)
   } catch (e) {
-    error.value = (e as Error).message
+    modalError.value = (e as Error).message
   } finally {
     busy.value = false
   }
@@ -998,6 +1166,7 @@ async function saveSendkey() {
 
 async function savePasswordChange() {
   if (busy.value) return
+  modalError.value = ''
   busy.value = true
   error.value = ''
   try {
@@ -1007,7 +1176,7 @@ async function savePasswordChange() {
     showPwdChange.value = false
     note.value = '登录密码已修改'
   } catch (e) {
-    error.value = (e as Error).message
+    modalError.value = (e as Error).message
   } finally {
     busy.value = false
   }
@@ -1015,6 +1184,7 @@ async function savePasswordChange() {
 
 async function saveSettings() {
   if (busy.value) return
+  modalError.value = ''
   busy.value = true
   error.value = ''
   try {
@@ -1029,7 +1199,7 @@ async function saveSettings() {
     note.value = '设置已保存'
     await load(false)
   } catch (e) {
-    error.value = (e as Error).message
+    modalError.value = (e as Error).message
   } finally {
     busy.value = false
   }
@@ -1167,17 +1337,28 @@ onMounted(() => {
       <div v-else ref="deckRef" class="fd-deck" @scroll.passive="onDeckScroll">
         <article v-for="entry in data.pools" :key="entry.pool.id" class="fd-card">
           <div class="fd-cardHead">
-            <div>
+            <div class="fd-cardHeadLeft">
               <div class="fd-cardTitleRow">
                 <h2>{{ poolShortName(entry.pool.name) }}</h2>
+                <button
+                  type="button"
+                  class="fd-editDirBtn"
+                  :aria-label="`编辑方向 ${entry.pool.name}`"
+                  @click="openPoolModal(entry)"
+                >
+                  <van-icon aria-hidden="true" name="edit" />
+                  <span>编辑</span>
+                </button>
+              </div>
+              <div class="fd-cardSubRow">
                 <span class="fd-zonePill" :class="zoneMeta(entry).zone">
                   {{ entry.metrics.current_layers.toFixed(1) }}层 · {{ zoneMeta(entry).label }}
                 </span>
+                <span class="fd-cardSub">
+                  1层 ¥{{ shortMoney(entry.pool.layer_amount) }} · 满仓 ¥{{ shortMoney(entry.pool.total_budget) }}
+                  <span v-if="entry.pool_market === 'HK'" class="fd-mktPill">港16:00收</span>
+                </span>
               </div>
-              <span class="fd-cardSub">
-                1层 ¥{{ shortMoney(entry.pool.layer_amount) }} · 满仓 ¥{{ shortMoney(entry.pool.total_budget) }}
-                <span v-if="entry.pool_market === 'HK'" class="fd-mktPill">港16:00收</span>
-              </span>
             </div>
             <div class="fd-cardPnl">
               <strong :class="pnlClass(entry.metrics.est_today_profit)">
@@ -1203,7 +1384,7 @@ onMounted(() => {
           <div class="fd-rulerBox">
             <div class="fd-rulerHead">
               <span>仓位分层 <b>{{ entry.metrics.current_layers.toFixed(2) }} / {{ entry.pool.total_layers }}</b></span>
-              <button class="fd-tinyBtn" @click="openPoolModal(entry)">调参数/规则</button>
+              <button type="button" class="fd-tinyBtn" @click="openPoolModal(entry, true)">改规则</button>
             </div>
             <div class="fd-blocks" :style="{ gridTemplateColumns: `repeat(${entry.pool.total_layers}, minmax(0, 1fr))` }">
               <div
@@ -1454,7 +1635,7 @@ onMounted(() => {
       :style="{ maxHeight: '92dvh' }"
       @click-overlay="!busy && (txOpen = false)"
     >
-      <form class="sheet" @submit.prevent="saveTx">
+      <form class="sheet" novalidate @submit.prevent="saveTx">
         <div class="sectionTitle">
           <h2>{{ txEditing ? '修改批次' : txForm.direction === 'BUY' ? '记买入' : '记卖出' }}</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="txOpen = false">
@@ -1488,7 +1669,7 @@ onMounted(() => {
           </template>
         </div>
 
-        <label>金额（元）<input v-model.number="txForm.amount" type="number" step="0.01" min="0.01" required /></label>
+        <label>金额（元）<input v-model="txForm.amount" type="number" step="any" min="0.01" inputmode="decimal" required /></label>
         <div class="formRow">
           <label>下单日<input v-model="txForm.trade_date" type="date" required /></label>
           <label>免赎回费天数
@@ -1509,6 +1690,7 @@ onMounted(() => {
           <span>自动同步更新当前持有金额</span>
           <van-switch v-model="txForm.update_value" size="22px" />
         </div>
+        <p v-if="modalError" class="fd-modalErr" role="alert">{{ modalError }}</p>
         <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存' }}</button>
       </form>
     </van-popup>
@@ -1522,7 +1704,7 @@ onMounted(() => {
       :style="{ maxHeight: '88dvh' }"
       @click-overlay="!busy && (syncOpen = false)"
     >
-      <form class="sheet" @submit.prevent="saveSync">
+      <form class="sheet" novalidate @submit.prevent="saveSync">
         <div class="sectionTitle">
           <h2>校准单只持仓</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="syncOpen = false">
@@ -1532,10 +1714,10 @@ onMounted(() => {
         <p v-if="syncItemRef" class="meta">
           {{ syncItemRef.name }}<template v-if="syncItemRef.settled_date"> · 已对齐 {{ syncItemRef.settled_date.slice(5) }}</template>（不影响已有满 7 天批次）
         </p>
-        <label>当前持有金额（元）<input v-model.number="syncForm.current_value" type="number" step="0.01" min="0" required /></label>
-        <label>持有收益 / 累计盈亏（元，亏损填负数）<input v-model.number="syncForm.cumulative_profit" type="number" step="0.01" required /></label>
+        <label>当前持有金额（元）<input v-model="syncForm.current_value" type="text" inputmode="decimal" autocomplete="off" placeholder="如 1200.50" /></label>
+        <label>持有收益 / 累计盈亏（元，亏损填负数）<input v-model="syncForm.cumulative_profit" type="text" autocomplete="off" placeholder="如 35.65 或 -304.07" /></label>
         <label v-if="syncForm.aligned_to_today">今日收益（元）<small>留空按正式净值自动算</small>
-          <input v-model="syncForm.today_profit" type="number" step="0.01" placeholder="留空自动算" />
+          <input v-model="syncForm.today_profit" type="text" autocomplete="off" placeholder="留空自动算" />
         </label>
         <div class="fd-alignBox">
           <div class="line">
@@ -1550,6 +1732,7 @@ onMounted(() => {
             }}
           </p>
         </div>
+        <p v-if="modalError" class="fd-modalErr" role="alert">{{ modalError }}</p>
         <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存并对齐' }}</button>
       </form>
     </van-popup>
@@ -1563,7 +1746,7 @@ onMounted(() => {
       :style="{ maxHeight: '92dvh' }"
       @click-overlay="!busy && (calibrateOpen = false)"
     >
-      <form class="sheet" @submit.prevent="saveCalibrate">
+      <form class="sheet" novalidate @submit.prevent="saveCalibrate">
         <div class="sectionTitle">
           <h2>一键校准持仓与收益</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="calibrateOpen = false">
@@ -1592,12 +1775,13 @@ onMounted(() => {
               <span>{{ row.pool_name }} · {{ row.code }}<template v-if="row.settled_date"> · 齐{{ row.settled_date.slice(5) }}</template></span>
             </div>
             <div :class="calibrateAlignedToday ? 'fd-calGrid3' : 'formRow'">
-              <label>持有金额<input v-model.number="row.current_value" type="number" step="0.01" min="0" required /></label>
-              <label>持有收益<input v-model.number="row.cumulative_profit" type="number" step="0.01" required /></label>
-              <label v-if="calibrateAlignedToday">今日收益<input v-model="row.today_profit" type="number" step="0.01" placeholder="自动" /></label>
+              <label>持有金额<input v-model="row.current_value" type="text" inputmode="decimal" autocomplete="off" /></label>
+              <label>持有收益<input v-model="row.cumulative_profit" type="text" autocomplete="off" placeholder="亏填负数" /></label>
+              <label v-if="calibrateAlignedToday">今日收益<input v-model="row.today_profit" type="text" autocomplete="off" placeholder="留空自动" /></label>
             </div>
           </div>
         </div>
+        <p v-if="modalError" class="fd-modalErr" role="alert">{{ modalError }}</p>
         <button class="primary wide" :disabled="busy || !calibrateRows.length">{{ busy ? '保存中…' : '保存并全部对齐' }}</button>
       </form>
     </van-popup>
@@ -1611,7 +1795,7 @@ onMounted(() => {
       :style="{ maxHeight: '92dvh' }"
       @click-overlay="!busy && (itemOpen = false)"
     >
-      <form class="sheet" @submit.prevent="saveItem">
+      <form class="sheet" novalidate @submit.prevent="saveItem">
         <div class="sectionTitle">
           <h2>{{ itemEditing ? '改标的映射' : '添加标的' }}</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="itemOpen = false">
@@ -1709,12 +1893,16 @@ onMounted(() => {
             <option v-for="p in data?.pools || []" :key="p.pool.id" :value="p.pool.id">{{ p.pool.name }}</option>
           </select>
         </label>
+        <p v-if="modalError" class="fd-modalErr" role="alert">{{ modalError }}</p>
         <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存' }}</button>
-        <button v-if="itemEditing" type="button" class="quietBtn wide" @click="removeItem(itemEditing)">删除标的</button>
+        <button v-if="itemEditing" type="button" class="fd-dangerBtn wide" :disabled="busy" @click="removeItem(itemEditing)">
+          <van-icon aria-hidden="true" name="delete-o" />
+          <span>删除此标的</span>
+        </button>
       </form>
     </van-popup>
 
-    <!-- 弹窗：调方向参数 & 自定义纪律规则引擎 -->
+    <!-- 弹窗：编辑方向名称、参数、规则与删除 -->
     <van-popup
       :show="poolOpen"
       position="bottom"
@@ -1723,25 +1911,25 @@ onMounted(() => {
       :style="{ maxHeight: '92dvh' }"
       @click-overlay="!busy && (poolOpen = false)"
     >
-      <form class="sheet" @submit.prevent="savePool">
+      <form class="sheet" novalidate @submit.prevent="savePool">
         <div class="sectionTitle">
-          <h2>{{ poolEditing ? '调整方向与纪律规则' : '新增方向' }}</h2>
+          <h2>{{ poolEditing ? '编辑方向' : '新增方向' }}</h2>
           <button type="button" class="iconBtn" aria-label="关闭" @click="poolOpen = false">
             <van-icon aria-hidden="true" name="cross" />
           </button>
         </div>
-        <label>方向名<input v-model="poolForm.name" required maxlength="60" /></label>
+        <label>方向名称<input v-model="poolForm.name" maxlength="60" placeholder="如 机器人 / 黄金 / 美股" /></label>
         <div class="formRow">
-          <label>满仓预算（元）<input v-model.number="poolForm.total_budget" type="number" step="100" min="100" required /></label>
-          <label>总层数<input v-model.number="poolForm.total_layers" type="number" min="1" max="100" required /></label>
+          <label>满仓预算（元）<input v-model="poolForm.total_budget" type="number" step="any" min="1" inputmode="decimal" /></label>
+          <label>总层数<input v-model="poolForm.total_layers" type="number" step="1" min="1" max="100" inputmode="numeric" /></label>
         </div>
         <div class="formRow">
-          <label>加仓上限（层）<input v-model.number="poolForm.max_buy_layers" type="number" step="0.5" min="1" max="100" required /></label>
-          <label>安全仓下限（层）<input v-model.number="poolForm.safe_min_layers" type="number" step="0.5" min="0" max="100" required /></label>
+          <label>加仓上限（层）<input v-model="poolForm.max_buy_layers" type="number" step="any" min="0.5" max="100" inputmode="decimal" /></label>
+          <label>安全仓下限（层）<input v-model="poolForm.safe_min_layers" type="number" step="any" min="0" max="100" inputmode="decimal" /></label>
         </div>
         <div class="formRow">
-          <label>日常仓（层）<input v-model.number="poolForm.daily_target_layers" type="number" step="0.5" min="0" max="100" required /></label>
-          <label>保收益比例<input v-model.number="poolForm.profit_take_ratio" type="number" step="0.01" min="0.05" max="5" required /></label>
+          <label>日常仓（层）<input v-model="poolForm.daily_target_layers" type="number" step="any" min="0" max="100" inputmode="decimal" /></label>
+          <label>保收益比例<input v-model="poolForm.profit_take_ratio" type="number" step="any" min="0.01" max="10" inputmode="decimal" /></label>
         </div>
 
         <button type="button" class="fd-toggleEditor" @click="showRuleEditor = !showRuleEditor">
@@ -1765,11 +1953,11 @@ onMounted(() => {
           </div>
           <div v-for="(t, i) in ruleDraft.buy_tiers" :key="'b' + i" class="fd-tierRow">
             <span>跌≥</span>
-            <input v-model.number="t.drop_gte" type="number" step="0.5" min="0.5" max="50" required />
+            <input v-model.number="t.drop_gte" type="number" step="any" min="0.1" max="50" />
             <span>% 加</span>
-            <input v-model.number="t.add_min" type="number" step="0.25" min="0.1" max="10" required />
+            <input v-model.number="t.add_min" type="number" step="any" min="0.1" max="10" />
             <span>~</span>
-            <input v-model.number="t.add_max" type="number" step="0.25" min="0.1" max="10" required />
+            <input v-model.number="t.add_max" type="number" step="any" min="0.1" max="10" />
             <span>层</span>
             <button type="button" class="fd-tierDel" @click="removeBuyTier(i)">×</button>
           </div>
@@ -1780,19 +1968,23 @@ onMounted(() => {
           </div>
           <div v-for="(t, i) in ruleDraft.sell_tiers" :key="'s' + i" class="fd-tierRow sell">
             <span>涨≥</span>
-            <input v-model.number="t.rise_gte" type="number" step="0.5" min="0.5" max="50" required />
+            <input v-model.number="t.rise_gte" type="number" step="any" min="0.1" max="50" />
             <span>%</span>
             <select v-model="t.mode">
               <option value="LAYER">减层</option>
               <option value="FRACTION">减比例</option>
             </select>
-            <input v-model.number="t.value" type="number" step="0.05" min="0.05" max="10" required />
+            <input v-model.number="t.value" type="number" step="any" min="0.01" max="10" />
             <button type="button" class="fd-tierDel" @click="removeSellTier(i)">×</button>
           </div>
         </div>
 
-        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存方向与规则' }}</button>
-        <button v-if="poolEditing" type="button" class="quietBtn wide" @click="removePool(poolEditing)">删除此方向</button>
+        <p v-if="modalError" class="fd-modalErr" role="alert">{{ modalError }}</p>
+        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : poolEditing ? '保存修改' : '创建方向' }}</button>
+        <button v-if="poolEditing" type="button" class="fd-dangerBtn wide" :disabled="busy" @click="removePool(poolEditing)">
+          <van-icon aria-hidden="true" name="delete-o" />
+          <span>{{ busy ? '处理中…' : `删除方向「${poolShortName(poolEditing.pool.name)}」` }}</span>
+        </button>
       </form>
     </van-popup>
 
@@ -1863,6 +2055,7 @@ onMounted(() => {
             <label>昵称<input v-model="settingsForm.nickname" maxlength="40" /></label>
           </div>
           <label>纪律备忘全文<textarea v-model="settingsForm.discipline_notice" rows="5" required></textarea></label>
+          <p v-if="modalError" class="fd-modalErr" role="alert">{{ modalError }}</p>
           <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存设置' }}</button>
         </form>
 
