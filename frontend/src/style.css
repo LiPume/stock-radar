@@ -158,6 +158,31 @@ label small {
   color: var(--muted);
   margin-left: auto;
 }
+.mastActions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+.mastActions .logout {
+  margin-left: 0;
+}
+.headerGuide {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--blue);
+  background: #edf4fc;
+  border: 1px solid #c9ddf4;
+  padding: 5px 11px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.headerGuide:hover {
+  background: #dfecfa;
+}
 .deskNav {
   align-self: stretch;
   display: flex;
@@ -1967,9 +1992,29 @@ label small {
 }
 .fd-ruleFoot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+}
+.fd-footLinkGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+.fd-originNote {
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px dashed #cbd5e1;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: #64748b;
+}
+.fd-originNote a {
+  color: #1d4ed8;
+  font-weight: 600;
+  text-decoration: underline;
 }
 .fd-histBar {
   display: flex;
@@ -2468,4 +2513,17 @@ label small {
 .fd-releaseList b {
   color: #0f172a;
   font-weight: 700;
+}
+.fd-releaseFoot {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px dashed #bfdbfe;
+}
+.fd-releaseGuide {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: #1d4ed8;
 }

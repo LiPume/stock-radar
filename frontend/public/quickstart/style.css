@@ -1,6 +1,8 @@
 :root {
   --bg: #f7f9fc;
   --surface: #ffffff;
+  --topbar-bg: rgba(255, 255, 255, 0.92);
+  --mobilenav-bg: rgba(255, 255, 255, 0.96);
   --surface-soft: #f0f4f9;
   --surface-tint: #eef4fc;
   --ink: #0f1f33;
@@ -11,23 +13,29 @@
   --brand: #143862;
   --brand-hover: #1d4e89;
   --brand-soft: rgba(20, 56, 98, 0.08);
+  --brand-border: rgba(20, 56, 98, 0.24);
   --link: #1a5496;
 
   /* 4-zone discipline ruler tokens */
   --safe: #d97706;
   --safe-bg: #fef3c7;
+  --safe-border: rgba(217, 119, 6, 0.34);
   --daily: #1d5bbf;
   --daily-bg: #dbeafe;
+  --daily-border: rgba(29, 91, 191, 0.28);
   --rebound: #7c3aed;
   --rebound-bg: #ede9fe;
+  --rebound-border: rgba(124, 58, 237, 0.26);
   --cap: #64748b;
   --cap-bg: #f1f5f9;
 
   /* A-share gain/loss semantics */
   --up: #c83232;
   --up-bg: #fef2f2;
+  --up-border: rgba(200, 50, 50, 0.28);
   --down: #13855c;
   --down-bg: #ecfdf5;
+  --down-border: rgba(19, 133, 92, 0.3);
 
   --shadow-sm: 0 2px 8px rgba(15, 31, 51, 0.05);
   --shadow-md: 0 12px 32px -8px rgba(15, 31, 51, 0.11);
@@ -44,6 +52,8 @@
 [data-theme='dark'] {
   --bg: #0b1523;
   --surface: #112034;
+  --topbar-bg: rgba(17, 32, 52, 0.92);
+  --mobilenav-bg: rgba(17, 32, 52, 0.96);
   --surface-soft: #162941;
   --surface-tint: #17304f;
   --ink: #edf3fa;
@@ -54,16 +64,22 @@
   --brand: #5aa3ff;
   --brand-hover: #7bb6ff;
   --brand-soft: rgba(90, 163, 255, 0.14);
+  --brand-border: rgba(90, 163, 255, 0.34);
   --link: #7cb6ff;
 
   --safe-bg: rgba(217, 119, 6, 0.2);
+  --safe-border: rgba(245, 158, 11, 0.38);
   --daily-bg: rgba(59, 130, 246, 0.22);
+  --daily-border: rgba(96, 165, 250, 0.34);
   --rebound-bg: rgba(139, 92, 246, 0.22);
+  --rebound-border: rgba(167, 139, 250, 0.34);
   --cap-bg: rgba(148, 163, 184, 0.16);
   --up: #f87171;
   --up-bg: rgba(248, 113, 113, 0.14);
+  --up-border: rgba(248, 113, 113, 0.34);
   --down: #34d399;
   --down-bg: rgba(52, 211, 153, 0.14);
+  --down-border: rgba(52, 211, 153, 0.36);
 
   --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.28);
   --shadow-md: 0 14px 36px -8px rgba(0, 0, 0, 0.42);
@@ -89,6 +105,7 @@ body {
   line-height: 1.72;
   color: var(--ink);
   background: var(--bg);
+  overflow-x: clip;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -114,7 +131,7 @@ pre,
   top: 0;
   z-index: 40;
   height: var(--topbar-h);
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  background: var(--topbar-bg);
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--border);
@@ -270,12 +287,13 @@ pre,
   position: sticky;
   top: var(--topbar-h);
   z-index: 35;
-  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  background: var(--mobilenav-bg);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
   scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
   padding: 8px 14px;
   gap: 7px;
 }
@@ -579,12 +597,13 @@ pre,
 .originLink {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   font-size: 13px;
   font-weight: 650;
   color: var(--brand);
   background: var(--surface-tint);
-  border: 1px solid color-mix(in srgb, var(--brand) 24%, transparent);
+  border: 1px solid var(--brand-border);
   padding: 7px 13px;
   border-radius: 10px;
   white-space: nowrap;
@@ -634,22 +653,22 @@ pre,
 
 .ruleBox.rb-navy {
   background: var(--surface-tint);
-  border-color: color-mix(in srgb, var(--daily) 24%, transparent);
+  border-color: var(--daily-border);
 }
 
 .ruleBox.rb-down {
   background: var(--down-bg);
-  border-color: color-mix(in srgb, var(--down) 26%, transparent);
+  border-color: var(--down-border);
 }
 
 .ruleBox.rb-up {
   background: var(--up-bg);
-  border-color: color-mix(in srgb, var(--up) 24%, transparent);
+  border-color: var(--up-border);
 }
 
 .ruleBox.rb-amber {
   background: var(--safe-bg);
-  border-color: color-mix(in srgb, var(--safe) 28%, transparent);
+  border-color: var(--safe-border);
 }
 
 .disclaimerBar {
@@ -773,9 +792,9 @@ pre,
   transition: transform 0.18s, background 0.18s, color 0.18s;
 }
 
-.rCell.z-safe { background: var(--safe-bg); color: var(--safe); border-color: color-mix(in srgb, var(--safe) 28%, transparent); }
-.rCell.z-daily { background: var(--daily-bg); color: var(--daily); border-color: color-mix(in srgb, var(--daily) 26%, transparent); }
-.rCell.z-rebound { background: var(--rebound-bg); color: var(--rebound); border-color: color-mix(in srgb, var(--rebound) 24%, transparent); }
+.rCell.z-safe { background: var(--safe-bg); color: var(--safe); border-color: var(--safe-border); }
+.rCell.z-daily { background: var(--daily-bg); color: var(--daily); border-color: var(--daily-border); }
+.rCell.z-rebound { background: var(--rebound-bg); color: var(--rebound); border-color: var(--rebound-border); }
 .rCell.z-cap { background: var(--cap-bg); color: var(--cap); border-color: var(--border); }
 
 .rCell.filled.z-safe { background: var(--safe); color: #fff; }
@@ -823,17 +842,17 @@ pre,
 
 .simResult.tone-down {
   background: var(--down-bg);
-  border-color: color-mix(in srgb, var(--down) 32%, transparent);
+  border-color: var(--down-border);
 }
 
 .simResult.tone-up {
   background: var(--up-bg);
-  border-color: color-mix(in srgb, var(--up) 30%, transparent);
+  border-color: var(--up-border);
 }
 
 .simResult.tone-amber {
   background: var(--safe-bg);
-  border-color: color-mix(in srgb, var(--safe) 35%, transparent);
+  border-color: var(--safe-border);
 }
 
 .simResHead {
@@ -1328,24 +1347,37 @@ pre,
   }
   .shell {
     grid-template-columns: minmax(0, 1fr);
-    padding: 18px 16px 64px;
+    padding: 16px 14px max(64px, env(safe-area-inset-bottom));
     gap: 0;
   }
   .sidenav {
     display: none;
   }
   .hero {
-    padding: 22px 18px 20px;
+    padding: 20px 16px 18px;
+  }
+  .hero h1 {
+    font-size: 25px;
+  }
+  .heroLead {
+    font-size: 14.8px;
+    margin-bottom: 18px;
   }
   .heroStats {
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 8px;
+    margin-top: 18px;
+    padding-top: 14px;
   }
   .statKey {
     font-size: 15px;
   }
+  .statVal {
+    font-size: 11.8px;
+    line-height: 1.45;
+  }
   .stepSection {
-    padding: 30px 0;
+    padding: 28px 0;
   }
   .stepGrid {
     grid-template-columns: minmax(0, 1fr);
@@ -1353,40 +1385,105 @@ pre,
     align-items: start;
   }
   .phoneFrame {
-    max-width: 260px;
+    max-width: min(268px, 78vw);
   }
   .cardGrid {
     grid-template-columns: minmax(0, 1fr);
   }
   .simCard {
-    padding: 18px 16px;
+    padding: 18px 15px;
+    margin-bottom: 24px;
   }
   .originCard {
-    padding: 20px 16px 18px;
+    padding: 18px 15px 16px;
   }
   .ruleSummaryGrid {
     grid-template-columns: minmax(0, 1fr);
   }
   .shareBanner {
-    padding: 22px 18px;
+    padding: 22px 16px;
+  }
+}
+
+@media (max-width: 540px) {
+  .heroActions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 9px;
+  }
+  .heroActions .btnPrimary,
+  .heroActions .btnGhost {
+    width: 100%;
+    min-height: 42px;
+  }
+  .originHead {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .originLink {
+    width: 100%;
+  }
+  .simControls {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+  .simChip {
+    text-align: center;
+    padding: 8px 6px;
+    font-size: 12.5px;
+  }
+  .simRulerWrap {
+    padding: 12px 10px;
+  }
+  .simRuler {
+    gap: 3px;
+  }
+  .shareActions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .shareActions .btnLight,
+  .shareActions .btnLightOutline {
+    width: 100%;
+    justify-content: center;
   }
 }
 
 @media (max-width: 480px) {
-  .brandTag {
+  .brandTag,
+  .ghIconBtn {
     display: none;
   }
   .topbarInner {
-    padding: 0 14px;
+    padding: 0 12px;
     gap: 8px;
+  }
+  .brand {
+    font-size: 15px;
+    gap: 8px;
+  }
+  .brand img {
+    width: 28px;
+    height: 28px;
   }
   .btnPrimary {
     padding: 7px 12px;
     font-size: 13px;
   }
   .rCell {
-    height: 27px;
+    height: 26px;
     font-size: 11px;
+    border-radius: 5px;
+  }
+  .stepHead {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+  .stepHead h2 {
+    font-size: 19px;
   }
 }
 

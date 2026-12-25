@@ -28,7 +28,7 @@
 <p align="center">
   <a href="https://lipume.github.io/stock-radar/quickstart/"><img src="https://img.shields.io/badge/Quickstart-3分钟上手指南-143862?style=flat-square" alt="3分钟上手指南" /></a>
   <a href="https://github.com/LiPume/stock-radar/actions"><img src="https://img.shields.io/github/actions/workflow/status/LiPume/stock-radar/pages.yml?style=flat-square&label=Pages%20CI" alt="GitHub Actions" /></a>
-  <img src="https://img.shields.io/badge/Version-v2.4.0-1d5bbf?style=flat-square" alt="Version v2.4.0" />
+  <img src="https://img.shields.io/badge/Version-v2.5.0-1d5bbf?style=flat-square" alt="Version v2.5.0" />
   <img src="https://img.shields.io/badge/Markets-A股%20·%20港股%20·%20美股QDII-13855c?style=flat-square" alt="CN HK US Markets" />
   <img src="https://img.shields.io/badge/Fund%20Quotes-零Key开箱即用-d97706?style=flat-square" alt="Zero Key Fund Quotes" />
 </p>

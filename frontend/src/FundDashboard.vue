@@ -1499,6 +1499,11 @@ onMounted(() => {
           <b v-if="splitNoteLine(line).head">{{ splitNoteLine(line).head }}：</b>{{ splitNoteLine(line).tail }}
         </li>
       </ul>
+      <div class="fd-releaseFoot">
+        <a class="fd-releaseGuide" href="./quickstart/" target="_blank" rel="noopener noreferrer">
+          <van-icon aria-hidden="true" name="guide-o" />查看 3 分钟快速上手指南 ↗
+        </a>
+      </div>
     </section>
 
     <!-- 顶部极简总盈亏英雄条 + 右上角收起态「纪律」 -->
@@ -1843,12 +1848,19 @@ onMounted(() => {
               <b>{{ activePool.pool.daily_target_layers }} 层</b> ｜ 加到 <b>{{ activePool.pool.max_buy_layers }} 层</b>博完反弹回收到日常仓。
             </p>
           </div>
+          <div class="fd-originNote">
+            默认「77 纪律」灵感参考公众号
+            <a href="https://mp.weixin.qq.com/s/mcfi9xgSnFiNWkOdX1p0jQ" target="_blank" rel="noopener noreferrer">Oops77 原文 ↗</a>（版权归原作者所有）。纯个人记账与规则提醒工具，不构成任何投资建议，理财有风险，入市需谨慎。
+          </div>
         </div>
 
         <div class="fd-ruleFoot">
-          <button class="linkBtn" @click="showFullNotice = !showFullNotice">
-            {{ showFullNotice ? '收起备忘' : '查看全文' }}
-          </button>
+          <div class="fd-footLinkGroup">
+            <button class="linkBtn" @click="showFullNotice = !showFullNotice">
+              {{ showFullNotice ? '收起备忘' : '查看全文' }}
+            </button>
+            <a class="linkBtn" href="./quickstart/" target="_blank" rel="noopener noreferrer">上手指南 ↗</a>
+          </div>
           <div class="fd-footActGroup">
             <button v-if="activePool" class="secondary compactBtn" @click="disciplineOpen = false; openPoolModal(activePool); showRuleEditor = true">
               自定义规则
