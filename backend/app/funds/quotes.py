@@ -45,7 +45,13 @@ HK_PROXY_ETFS = {
     "513060.SH", "513050.SH", "513120.SH", "513090.SH", "159792.SZ",
     "513660.SH", "159920.SZ", "513190.SH", "513230.SH",
 }
-HK_KEYWORDS = ("恒生", "恒科", "港股", "H股", "香港", "QDII")
+US_PROXY_ETFS = {
+    "159941.SZ", "513100.SH", "513500.SH", "159655.SZ", "513300.SH",
+    "513110.SH", "159632.SZ", "159509.SZ", "513870.SH", "513650.SH",
+    "159612.SZ", "513400.SH",
+}
+US_KEYWORDS = ("纳斯达克", "纳指", "标普", "美股", "道琼斯", "美国", "S&P", "NASDAQ", "NDX", "费城半导体", "全球科技", "海外科技", "全球精选")
+HK_KEYWORDS = ("恒生", "恒科", "港股", "H股", "香港", "中概互联", "中国互联", "QDII")
 
 
 def normalize_etf_code(raw: str) -> str:
@@ -155,10 +161,13 @@ def infer_market_and_confirm(
     atype = (asset_type or "OFF_FUND").upper()
     pc = (proxy_etf_code or "").upper()
     nm = name or ""
-    if market in ("CN", "HK"):
+    nm_upper = nm.upper()
+    if market in ("CN", "HK", "US"):
         resolved_market = market
     elif atype == "HK_STOCK" or pc.endswith(".HK"):
         resolved_market = "HK"
+    elif atype == "OFF_FUND" and (pc in US_PROXY_ETFS or any(k in nm_upper for k in US_KEYWORDS)):
+        resolved_market = "US"
     elif atype == "OFF_FUND" and (pc in HK_PROXY_ETFS or any(k in nm for k in HK_KEYWORDS)):
         resolved_market = "HK"
     else:
@@ -169,7 +178,7 @@ def infer_market_and_confirm(
     elif atype in ("ETF", "A_STOCK", "HK_STOCK"):
         resolved_confirm = 0
     else:
-        resolved_confirm = 2 if resolved_market == "HK" else 1
+        resolved_confirm = 2 if resolved_market in ("HK", "US") else 1
     return resolved_market, resolved_confirm
 
 
@@ -961,7 +970,11 @@ def lookup_assets(query: str, *, enrich_holdings: bool = True) -> list[dict]:
                     "confirm_days": confirm_days,
                     "default_hold_days": 30 if sc == "A" else 7,
                     "position_ratio": None,
-                    "badge": "场外QDII · T+2" if confirm_days == 2 else "场外基金 · T+1",
+                    "badge": (
+                        "美股QDII · T+2"
+                        if market == "US"
+                        else ("港股QDII · T+2" if confirm_days == 2 else "场外基金 · T+1")
+                    ),
                 }
             )
         elif mkt in ("sh", "sz", "bj") and SIX_DIGIT_RE.fullmatch(code):
@@ -1030,7 +1043,11 @@ def lookup_assets(query: str, *, enrich_holdings: bool = True) -> list[dict]:
                     )
                     item["market"] = market
                     item["confirm_days"] = confirm_days
-                    item["badge"] = "场外QDII · T+2" if confirm_days == 2 else "场外基金 · T+1"
+                    item["badge"] = (
+                        "美股QDII · T+2"
+                        if market == "US"
+                        else ("港股QDII · T+2" if confirm_days == 2 else "场外基金 · T+1")
+                    )
                 break
 
     return results[:8]

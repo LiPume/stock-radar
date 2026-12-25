@@ -5,6 +5,7 @@ without requiring any LLM at runtime.
 """
 from __future__ import annotations
 
+from calendar import monthrange
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -56,6 +57,291 @@ def advance_trading_days(day: date, count: int) -> date:
     for _ in range(max(0, int(count))):
         cursor = next_trading_day(cursor)
     return cursor
+
+
+# ------------------------------------------------------------------
+# Overseas exchange holidays (US NYSE/NASDAQ & HK HKEX) for QDII SIP
+# ------------------------------------------------------------------
+
+def _easter_sunday(year: int) -> date:
+    """Anonymous Gregorian algorithm for Easter Sunday."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def _nth_weekday(year: int, month: int, iso_weekday: int, n: int) -> date:
+    first = date(year, month, 1)
+    offset = (iso_weekday - first.isoweekday()) % 7
+    return first + timedelta(days=offset + (n - 1) * 7)
+
+
+def _last_weekday(year: int, month: int, iso_weekday: int) -> date:
+    last = date(year, month, monthrange(year, month)[1])
+    offset = (last.isoweekday() - iso_weekday) % 7
+    return last - timedelta(days=offset)
+
+
+def _nyse_observed(day: date) -> date:
+    if day.isoweekday() == 6:
+        return day - timedelta(days=1)
+    if day.isoweekday() == 7:
+        return day + timedelta(days=1)
+    return day
+
+
+def _us_market_holidays(year: int) -> dict[date, str]:
+    easter = _easter_sunday(year)
+    holidays: dict[date, str] = {}
+    # New Year's Day (NYSE closes Monday if Jan 1 is Sunday; stays open Dec 31 if Jan 1 is Saturday)
+    nyd = date(year, 1, 1)
+    if nyd.isoweekday() == 7:
+        holidays[date(year, 1, 2)] = "元旦"
+    elif nyd.isoweekday() <= 5:
+        holidays[nyd] = "元旦"
+    holidays[_nth_weekday(year, 1, 1, 3)] = "马丁路德金日"
+    holidays[_nth_weekday(year, 2, 1, 3)] = "总统日"
+    holidays[easter - timedelta(days=2)] = "耶稣受难日"
+    holidays[_last_weekday(year, 5, 1)] = "阵亡将士纪念日"
+    holidays[_nyse_observed(date(year, 6, 19))] = "六月节"
+    holidays[_nyse_observed(date(year, 7, 4))] = "独立日"
+    holidays[_nth_weekday(year, 9, 1, 1)] = "劳动节"
+    holidays[_nth_weekday(year, 11, 4, 4)] = "感恩节"
+    holidays[_nyse_observed(date(year, 12, 25))] = "圣诞节"
+    return holidays
+
+
+_HK_HOLIDAYS_EXPLICIT: dict[int, dict[str, str]] = {
+    2025: {
+        "2025-01-01": "元旦",
+        "2025-01-29": "春节",
+        "2025-01-30": "春节",
+        "2025-01-31": "春节",
+        "2025-04-04": "清明节",
+        "2025-04-18": "耶稣受难日",
+        "2025-04-21": "复活节星期一",
+        "2025-05-01": "劳动节",
+        "2025-05-05": "佛诞",
+        "2025-07-01": "回归纪念日",
+        "2025-10-01": "国庆节",
+        "2025-10-07": "中秋节次日",
+        "2025-10-29": "重阳节",
+        "2025-12-25": "圣诞节",
+        "2025-12-26": "圣诞节次日",
+    },
+    2026: {
+        "2026-01-01": "元旦",
+        "2026-02-17": "春节",
+        "2026-02-18": "春节",
+        "2026-02-19": "春节",
+        "2026-04-03": "耶稣受难日",
+        "2026-04-06": "复活节星期一",
+        "2026-04-07": "清明节补假",
+        "2026-05-01": "劳动节",
+        "2026-05-25": "佛诞补假",
+        "2026-06-19": "端午节",
+        "2026-07-01": "回归纪念日",
+        "2026-10-01": "国庆节",
+        "2026-10-19": "重阳节补假",
+        "2026-12-25": "圣诞节",
+    },
+    2027: {
+        "2027-01-01": "元旦",
+        "2027-02-08": "春节",
+        "2027-02-09": "春节",
+        "2027-03-26": "耶稣受难日",
+        "2027-03-29": "复活节星期一",
+        "2027-04-05": "清明节",
+        "2027-05-03": "劳动节补假",
+        "2027-05-13": "佛诞",
+        "2027-06-09": "端午节",
+        "2027-07-01": "回归纪念日",
+        "2027-09-16": "中秋节次日",
+        "2027-10-01": "国庆节",
+        "2027-10-08": "重阳节",
+        "2027-12-27": "圣诞节补假",
+    },
+}
+
+
+def us_market_holiday_name(day: date) -> str | None:
+    return _us_market_holidays(day.year).get(day)
+
+
+def hk_market_holiday_name(day: date) -> str | None:
+    explicit = _HK_HOLIDAYS_EXPLICIT.get(day.year)
+    if explicit is not None:
+        return explicit.get(day.isoformat())
+    # Algorithmic fallback for 2028+ covering Western + fixed HK statutory holidays
+    easter = _easter_sunday(day.year)
+    fallback: dict[date, str] = {
+        easter - timedelta(days=2): "耶稣受难日",
+        easter + timedelta(days=1): "复活节星期一",
+    }
+    for m, d_num, label in ((1, 1, "元旦"), (5, 1, "劳动节"), (7, 1, "回归纪念日"), (10, 1, "国庆节")):
+        dt = date(day.year, m, d_num)
+        if dt.isoweekday() == 7:
+            fallback[dt + timedelta(days=1)] = f"{label}补假"
+        elif dt.isoweekday() <= 5:
+            fallback[dt] = label
+    xmas = date(day.year, 12, 25)
+    boxing = date(day.year, 12, 26)
+    if xmas.isoweekday() == 7:
+        fallback[boxing] = "圣诞节次日"
+        fallback[date(day.year, 12, 27)] = "圣诞节补假"
+    elif xmas.isoweekday() == 6:
+        fallback[date(day.year, 12, 27)] = "圣诞节补假"
+    else:
+        fallback[xmas] = "圣诞节"
+        if boxing.isoweekday() <= 5:
+            fallback[boxing] = "圣诞节次日"
+    return fallback.get(day)
+
+
+def is_us_trading_day(day: date) -> bool:
+    return day.weekday() < 5 and us_market_holiday_name(day) is None
+
+
+def is_hk_trading_day(day: date) -> bool:
+    return day.weekday() < 5 and hk_market_holiday_name(day) is None
+
+
+def market_holiday_reason(day: date, market: str = "CN") -> str | None:
+    """Return a concise Chinese holiday reason if `day` is closed for CN or overseas QDII market."""
+    mkt = (market or "CN").upper()
+    if day.weekday() >= 5:
+        return "周末休市"
+    if not is_cn_trading_day(day)[0]:
+        return "A股休市"
+    if mkt == "HK":
+        h = hk_market_holiday_name(day)
+        if h:
+            return f"港股休市（{h}）"
+    elif mkt == "US":
+        h = us_market_holiday_name(day)
+        if h:
+            return f"美股休市（{h}）"
+    return None
+
+
+def is_market_sip_day(day: date, market: str = "CN") -> bool:
+    """True iff both CN subscription channel and the fund's underlying market (CN/HK/US) are open."""
+    return market_holiday_reason(day, market) is None
+
+
+def current_or_next_market_day(day: date, market: str = "CN") -> date:
+    cursor = day
+    while not is_market_sip_day(cursor, market):
+        cursor += timedelta(days=1)
+    return cursor
+
+
+def next_market_trading_day(day: date, market: str = "CN") -> date:
+    return current_or_next_market_day(day + timedelta(days=1), market)
+
+
+WEEKDAY_CN = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日"}
+
+
+def format_sip_schedule(frequency: str, *, weekday: int = 1, day_of_month: int = 1) -> str:
+    freq = (frequency or "WEEKLY").upper()
+    if freq == "DAILY":
+        return "每交易日"
+    if freq == "WEEKLY":
+        return f"每{WEEKDAY_CN.get(int(weekday), '周一')}"
+    if freq == "BIWEEKLY":
+        return f"每两{WEEKDAY_CN.get(int(weekday), '周一')}"
+    if freq == "MONTHLY":
+        return f"每月{max(1, min(31, int(day_of_month)))}日"
+    return freq
+
+
+def compute_next_sip_date(
+    frequency: str,
+    start_date: date,
+    *,
+    weekday: int = 1,
+    day_of_month: int = 1,
+    after_date: date | None = None,
+    market: str = "CN",
+) -> date:
+    """Compute the next effective joint trading day (CN + overseas HK/US if QDII) for a recurring SIP plan.
+
+    Matches Alipay fund SIP rules:
+    - DAILY: every open joint trading day >= start_date (and > after_date).
+    - WEEKLY / BIWEEKLY: target weekday (1=Mon..5=Fri), stepping 7 or 14 days from the first
+      matching weekday >= start_date; defers CN or overseas (HK/US) holidays (e.g. Christmas) to next open day.
+    - MONTHLY: target day_of_month (1..31, clamped to month's last day); defers holidays to next open day.
+    - Strictly skips past `after_date` so long holidays never double-trigger on the same day.
+    """
+    freq = (frequency or "WEEKLY").upper()
+    mkt = (market or "CN").upper()
+
+    if freq == "DAILY":
+        base = max(start_date, after_date + timedelta(days=1)) if after_date is not None else start_date
+        return current_or_next_market_day(base, mkt)
+
+    if freq in ("WEEKLY", "BIWEEKLY"):
+        target_wd = max(1, min(5, int(weekday)))
+        step = 14 if freq == "BIWEEKLY" else 7
+        offset = (target_wd - start_date.isoweekday()) % 7
+        nominal = start_date + timedelta(days=offset)
+        # Fast-forward when after_date is far ahead of start_date
+        if after_date is not None and after_date > nominal + timedelta(days=step * 2):
+            jumps = ((after_date - nominal).days // step) - 1
+            if jumps > 0:
+                nominal += timedelta(days=jumps * step)
+        for _ in range(400):
+            eff = current_or_next_market_day(nominal, mkt)
+            if after_date is None:
+                if eff >= start_date:
+                    return eff
+            elif eff > after_date:
+                return eff
+            nominal += timedelta(days=step)
+        return current_or_next_market_day(
+            max(start_date, (after_date + timedelta(days=1)) if after_date else start_date), mkt
+        )
+
+    if freq == "MONTHLY":
+        dom = max(1, min(31, int(day_of_month)))
+        year, month = start_date.year, start_date.month
+        if after_date is not None and after_date > start_date:
+            # Start checking 1 month before after_date to catch deferred month-end dates
+            year, month = after_date.year, after_date.month - 1
+            if month < 1:
+                year -= 1
+                month = 12
+            if (year, month) < (start_date.year, start_date.month):
+                year, month = start_date.year, start_date.month
+        for _ in range(240):
+            last_day = monthrange(year, month)[1]
+            nominal = date(year, month, min(dom, last_day))
+            if nominal >= start_date:
+                eff = current_or_next_market_day(nominal, mkt)
+                if after_date is None or eff > after_date:
+                    return eff
+            month += 1
+            if month > 12:
+                month = 1
+                year += 1
+        return current_or_next_market_day(
+            max(start_date, (after_date + timedelta(days=1)) if after_date else start_date), mkt
+        )
+
+    raise ValueError(f"不支持的定投周期：{frequency}")
 
 
 def estimate_confirm_date(trade_date: date, before_cutoff: bool = True, confirm_days: int = 1) -> date:
@@ -507,7 +793,9 @@ def evaluate_pool(
     markets = {i["market"] for i in active_items}
     if markets == {"HK"}:
         pool_market = "HK"
-    elif "HK" in markets and "CN" in markets:
+    elif markets == {"US"}:
+        pool_market = "US"
+    elif len(markets) > 1:
         pool_market = "MIXED"
     else:
         pool_market = "CN"

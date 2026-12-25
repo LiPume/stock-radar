@@ -16,11 +16,13 @@ import {
   type FundItemView,
   type FundPoolView,
   type FundSettings,
+  type FundSipPlan,
   type FundTx,
   type LookupAssetItem,
   type MarketSession,
   type PoolRules,
   type SellTier,
+  type SipFrequency,
 } from './fundApi'
 
 defineProps<{ isolated?: boolean }>()
@@ -149,7 +151,54 @@ const settingsForm = reactive<FundSettings>({
   nickname: '',
 })
 
+const sipListOpen = ref(false)
+const sipFormOpen = ref(false)
+const sipEditing = ref<FundSipPlan | null>(null)
+const sipForm = reactive({
+  fund_item_id: 0,
+  amount: '100',
+  frequency: 'WEEKLY' as SipFrequency,
+  weekday: 1,
+  day_of_month: '15' as string | number,
+  start_date: '',
+  note: '',
+  enabled: true,
+})
+
 const todayDate = computed(() => data.value?.trade_date || new Date().toISOString().slice(0, 10))
+const nextTradingDate = computed(() => data.value?.next_trading_date || todayDate.value)
+const allSipPlans = computed(() => data.value?.sip_plans || [])
+const activeSipCount = computed(() => allSipPlans.value.filter((s) => s.enabled).length)
+const allFundOptions = computed(() => {
+  const out: {
+    id: number
+    name: string
+    poolName: string
+    layerAmount: number
+    settledToday: boolean
+    market: MarketSession
+    marketHoliday: string | null
+    nextTradingDate: string
+  }[] = []
+  for (const p of data.value?.pools || []) {
+    for (const it of p.items) {
+      if (!it.enabled) continue
+      out.push({
+        id: it.id,
+        name: it.name,
+        poolName: poolShortName(p.pool.name),
+        layerAmount: p.pool.layer_amount,
+        settledToday: Boolean(it.settled_today),
+        market: it.market || 'CN',
+        marketHoliday: it.market_holiday || null,
+        nextTradingDate: it.next_sip_trading_date || nextTradingDate.value,
+      })
+    }
+  }
+  return out
+})
+const selectedSipOption = computed(() => allFundOptions.value.find((o) => o.id === sipForm.fund_item_id) ?? null)
+const selectedSipNextDate = computed(() => selectedSipOption.value?.nextTradingDate || nextTradingDate.value)
 const phase = computed(() => data.value?.market_phase || (data.value?.is_trading_day ? 'TRADING' : 'HOLIDAY'))
 const hkPhase = computed(() => data.value?.hk_market_phase || phase.value)
 const isClosed = computed(() => phase.value === 'CLOSED' || phase.value === 'HOLIDAY')
@@ -267,6 +316,10 @@ function formatItemPrice(item: FundItemView): string {
 }
 
 function itemTag(item: FundItemView): { cls: string; text: string } | null {
+  if (item.market_holiday && item.market !== 'CN') {
+    const shortHol = item.market_holiday.replace(/休市（(.+)）/, '·$1').replace(/休市/, '')
+    return { cls: 'stock', text: `${shortHol}休市` }
+  }
   if (item.quote.ok && item.quote.quote_kind === 'OFFICIAL_NAV') return { cls: 'official', text: '正式净值' }
   if (item.quote.ok && item.quote.quote_kind === 'HOLDINGS_EST') {
     const pctMatch = item.quote.detail?.match(/(\d+)%/)
@@ -275,6 +328,7 @@ function itemTag(item: FundItemView): { cls: string; text: string } | null {
   if (item.asset_type === 'HK_STOCK') return { cls: 'hk', text: '港股' }
   if (item.asset_type === 'A_STOCK') return { cls: 'stock', text: 'A股' }
   if (item.asset_type === 'ETF') return { cls: 'etf', text: '场内ETF' }
+  if (item.market === 'US') return { cls: 'hk', text: '美T+2' }
   if (item.market === 'HK') return { cls: 'hk', text: '港T+2' }
   return null
 }
@@ -287,6 +341,20 @@ function itemSubCode(item: FundItemView): string {
   }
   const ticker = (item.proxy_etf_code || item.quote_key).replace(/\.(SH|SZ|BJ|HK)$/, '')
   return ticker
+}
+
+function itemSipBadge(item: FundItemView): string | null {
+  const active = (item.sip_plans || []).filter((s) => s.enabled)
+  if (!active.length) return null
+  if (active.length > 1) return `定投 ${active.length}项`
+  const sp = active[0]
+  const shortFreq =
+    sp.frequency === 'DAILY'
+      ? '日'
+      : sp.frequency === 'MONTHLY'
+        ? `${sp.day_of_month}号`
+        : sp.schedule_label.replace(/^每/, '')
+  return `定投¥${shortMoney(sp.amount)}/${shortFreq}`
 }
 
 function compactAction(entry: FundPoolView): { cls: string; title: string; sub: string } {
@@ -314,13 +382,17 @@ function compactAction(entry: FundPoolView): { cls: string; title: string; sub: 
     const refHint =
       dec.action === 'TAKE_PROFIT_25'
         ? '已达保收益线·明早留意'
-        : hasOfficial
-          ? '已按正式净值结算'
-          : dec.action === 'BUY_DIP' || dec.action === 'SELL_RALLY'
-            ? `收盘参照：${dec.suggested_layers_text}`
-            : entry.pool_market === 'HK'
-              ? '港股16:00已收盘'
-              : '15:00 已截止下单'
+        : entry.pool_phase === 'HOLIDAY' && entry.items.some((i) => i.market_holiday && i.market !== 'CN')
+          ? entry.items.find((i) => i.market_holiday && i.market !== 'CN')!.market_holiday!
+          : hasOfficial
+            ? '已按正式净值结算'
+            : dec.action === 'BUY_DIP' || dec.action === 'SELL_RALLY'
+              ? `收盘参照：${dec.suggested_layers_text}`
+              : entry.pool_market === 'HK'
+                ? '港股16:00已收盘'
+                : entry.pool_market === 'US'
+                  ? '美股QDII按净值结算'
+                  : '15:00 已截止下单'
     return { cls: pnlClass(todayPnl), title: pnlText, sub: refHint }
   }
   if (dec.action === 'TAKE_PROFIT_25') {
@@ -798,7 +870,7 @@ function openItemModal(poolId: number, item: FundItemView | null) {
 function selectAssetType(atype: AssetType) {
   itemForm.asset_type = atype
   if (atype === 'OFF_FUND') {
-    itemForm.confirm_days = itemForm.market === 'HK' ? 2 : 1
+    itemForm.confirm_days = itemForm.market === 'HK' || itemForm.market === 'US' ? 2 : 1
     itemForm.share_class = itemForm.share_class === 'A' ? 'A' : 'C'
     itemForm.default_hold_days = itemForm.share_class === 'A' ? 30 : 7
   } else if (atype === 'ETF') {
@@ -1134,6 +1206,165 @@ async function removePool(p: FundPoolView) {
 }
 
 // Settings, WeChat SendKey, Password & Privacy Export/Delete
+function openSipList() {
+  modalError.value = ''
+  sipListOpen.value = true
+}
+
+function defaultSipStartDate(itemId: number): string {
+  const opt = allFundOptions.value.find((o) => o.id === itemId)
+  const hhmm = (data.value?.as_of || '').slice(11, 16)
+  if (opt?.marketHoliday || !data.value?.is_trading_day || isClosed.value || hhmm >= '14:50' || opt?.settledToday) {
+    return opt?.nextTradingDate || nextTradingDate.value
+  }
+  return todayDate.value
+}
+
+function openSipForItem(item: FundItemView) {
+  const existing = item.sip_plans || []
+  if (existing.length === 1) {
+    openSipEditor(existing[0])
+    return
+  }
+  if (existing.length > 1) {
+    openSipList()
+    return
+  }
+  openSipEditor(null, item.id)
+}
+
+function openSipEditor(plan: FundSipPlan | null, presetItemId?: number) {
+  modalError.value = ''
+  sipEditing.value = plan
+  if (plan) {
+    Object.assign(sipForm, {
+      fund_item_id: plan.fund_item_id,
+      amount: String(plan.amount),
+      frequency: plan.frequency,
+      weekday: plan.weekday || 1,
+      day_of_month: String(plan.day_of_month || 1),
+      start_date: plan.start_date,
+      note: plan.note || '',
+      enabled: plan.enabled,
+    })
+  } else {
+    const chosenId = presetItemId || allFundOptions.value[0]?.id || 0
+    Object.assign(sipForm, {
+      fund_item_id: chosenId,
+      amount: '100',
+      frequency: 'WEEKLY' as SipFrequency,
+      weekday: Math.min(5, Math.max(1, new Date().getDay() || 1)),
+      day_of_month: '15',
+      start_date: defaultSipStartDate(chosenId),
+      note: '',
+      enabled: true,
+    })
+  }
+  sipListOpen.value = false
+  sipFormOpen.value = true
+}
+
+async function saveSipPlan() {
+  if (busy.value) return
+  modalError.value = ''
+  if (!sipForm.fund_item_id) {
+    modalError.value = '请先在方向卡片里添加至少一只标的'
+    return
+  }
+  const amt = parseRequiredNum(sipForm.amount)
+  if (amt == null || amt <= 0) {
+    modalError.value = '每期定投金额请填写大于 0 的数字'
+    return
+  }
+  const dom = Math.round(parseRequiredNum(sipForm.day_of_month) ?? 0)
+  if (sipForm.frequency === 'MONTHLY' && (dom < 1 || dom > 31)) {
+    modalError.value = '每月扣款日请填写 1 ~ 31 之间的整数'
+    return
+  }
+  if (!sipForm.start_date) {
+    modalError.value = '请选择首次生效日期'
+    return
+  }
+  busy.value = true
+  error.value = ''
+  try {
+    const payload = {
+      fund_item_id: sipForm.fund_item_id,
+      amount: amt,
+      frequency: sipForm.frequency,
+      weekday: sipForm.weekday,
+      day_of_month: sipForm.frequency === 'MONTHLY' ? dom : 1,
+      start_date: sipForm.start_date,
+      note: sipForm.note.trim(),
+      enabled: sipForm.enabled,
+    }
+    if (sipEditing.value) {
+      const res = await fundApi.patchSip(sipEditing.value.id, payload)
+      if (res.dashboard) data.value = res.dashboard
+      else await load(false)
+      sipFormOpen.value = false
+      note.value = `已更新定投（下次 ${res.next_run_date?.slice(5) || ''} 自动记账）`
+    } else {
+      const res = await fundApi.createSip(payload)
+      if (res.dashboard) data.value = res.dashboard
+      else await load(false)
+      sipFormOpen.value = false
+      note.value =
+        res.total_runs > 0
+          ? `定投已开启并记入今日 ¥${shortMoney(amt)}，下次 ${res.next_run_date?.slice(5) || ''}`
+          : `定投已开启，将于 ${res.next_run_date?.slice(5) || ''} 起自动记账`
+    }
+  } catch (e) {
+    modalError.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+
+async function toggleSipEnabled(plan: FundSipPlan, nextVal: boolean) {
+  if (busy.value) return
+  busy.value = true
+  modalError.value = ''
+  try {
+    const res = await fundApi.patchSip(plan.id, { enabled: nextVal })
+    if (res.dashboard) data.value = res.dashboard
+    else await load(false)
+    note.value = nextVal ? `已恢复「${plan.item_name}」定投` : `已暂停「${plan.item_name}」定投`
+  } catch (e) {
+    modalError.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+
+async function removeSipPlan(plan: FundSipPlan) {
+  if (busy.value) return
+  try {
+    await showConfirmDialog({
+      title: '删除定投计划',
+      message: `删除「${plan.item_name}」的${plan.schedule_label} ¥${shortMoney(plan.amount)} 定投？已自动记入的历史买入记录会保留。`,
+      confirmButtonText: '确认删除',
+      confirmButtonColor: '#dc2626',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  busy.value = true
+  modalError.value = ''
+  try {
+    const res = await fundApi.deleteSip(plan.id)
+    if (res.dashboard) data.value = res.dashboard
+    else await load(false)
+    sipFormOpen.value = false
+    note.value = '已删除定投计划'
+  } catch (e) {
+    modalError.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+
 function openSettings() {
   if (!data.value) return
   modalError.value = ''
@@ -1357,6 +1588,7 @@ onMounted(() => {
                 <span class="fd-cardSub">
                   1层 ¥{{ shortMoney(entry.pool.layer_amount) }} · 满仓 ¥{{ shortMoney(entry.pool.total_budget) }}
                   <span v-if="entry.pool_market === 'HK'" class="fd-mktPill">港16:00收</span>
+                  <span v-else-if="entry.pool_market === 'US'" class="fd-mktPill">美QDII</span>
                 </span>
               </div>
             </div>
@@ -1440,6 +1672,7 @@ onMounted(() => {
                   <div class="fd-etfSubRow">
                     <span>{{ itemSubCode(item) }}</span>
                     <span v-if="itemTag(item)" class="fd-kindTag" :class="itemTag(item)!.cls">{{ itemTag(item)!.text }}</span>
+                    <span v-if="itemSipBadge(item)" class="fd-kindTag sip">{{ itemSipBadge(item) }}</span>
                   </div>
                 </div>
                 <div class="fd-etfMid">
@@ -1460,8 +1693,9 @@ onMounted(() => {
                 <div class="fd-drawerBtns">
                   <button class="fd-act buy" @click="openNewTx(entry, item, 'BUY')">+ 买</button>
                   <button class="fd-act sell" @click="openNewTx(entry, item, 'SELL')">- 卖</button>
+                  <button class="fd-act sip" @click="openSipForItem(item)">定投</button>
                   <button class="fd-act" @click="openSync(item)">校对</button>
-                  <button class="fd-act" @click="openItemModal(entry.pool.id, item)">改映射</button>
+                  <button class="fd-act" @click="openItemModal(entry.pool.id, item)">映射</button>
                 </div>
 
                 <div class="fd-miniLots">
@@ -1513,11 +1747,12 @@ onMounted(() => {
       <footer class="fd-footerBar">
         <span class="fd-wxStat">
           <i class="dot" :class="{ good: data.status.sendkey_configured && data.settings.notifications_enabled }"></i>
-          {{ data.status.sendkey_configured ? `${data.settings.report_time} 微信 · ${data.status.quota.used}/${data.status.quota.limit}` : '未绑微信 · 点设置' }}
+          {{ data.status.sendkey_configured ? `${data.settings.report_time} 微信` : '未绑微信' }}
         </span>
         <div class="fd-footerBtns">
+          <button @click="openSipList">定投<em v-if="activeSipCount" class="fd-sipDot">{{ activeSipCount }}</em></button>
           <button @click="openCalibrate">校准</button>
-          <button :disabled="sending" @click="sendNowReport">{{ sending ? '发送中' : '发日报' }}</button>
+          <button :disabled="sending" @click="sendNowReport">{{ sending ? '发送中' : '日报' }}</button>
           <button @click="openHistory">历史</button>
           <button @click="openSettings">设置</button>
         </div>
@@ -1852,9 +2087,13 @@ onMounted(() => {
           </div>
           <div class="formRow">
             <label>市场时段
-              <select v-model="itemForm.market" @change="itemForm.confirm_days = itemForm.market === 'HK' ? 2 : 1">
+              <select
+                v-model="itemForm.market"
+                @change="itemForm.confirm_days = itemForm.market === 'HK' || itemForm.market === 'US' ? 2 : 1"
+              >
                 <option value="CN">A股（15:00收）</option>
-                <option value="HK">港股/QDII（16:00收）</option>
+                <option value="HK">港股QDII（16:00收 · 含港股节假日）</option>
+                <option value="US">美股/全球QDII（T+2 · 含美股节假日）</option>
               </select>
             </label>
             <label>确认规则
@@ -2073,6 +2312,217 @@ onMounted(() => {
           </button>
         </div>
       </div>
+    </van-popup>
+
+    <!-- 抽屉：定时定投计划列表 -->
+    <van-popup
+      :show="sipListOpen"
+      position="bottom"
+      round
+      safe-area-inset-bottom
+      :style="{ maxHeight: '88dvh' }"
+      @click-overlay="!busy && (sipListOpen = false)"
+    >
+      <div class="sheet">
+        <div class="sectionTitle">
+          <h2>定时定投计划</h2>
+          <div class="fd-footActGroup">
+            <button
+              type="button"
+              class="primary compactBtn"
+              :disabled="!allFundOptions.length"
+              @click="openSipEditor(null)"
+            >
+              + 新建定投
+            </button>
+            <button type="button" class="iconBtn" aria-label="关闭" @click="sipListOpen = false">
+              <van-icon aria-hidden="true" name="cross" />
+            </button>
+          </div>
+        </div>
+
+        <div class="fd-alignBox">
+          <p class="fd-alignTip" style="margin-top: 0">
+            到点自动记入买入并算满7天批次，次日起自动复利（仅自动记账，不代客下单；遇 A股 / 港股 / 美股圣诞、复活、感恩等休市日自动顺延至下一个共同交易日）。
+          </p>
+        </div>
+
+        <p v-if="modalError" class="fd-modalErr" role="alert">{{ modalError }}</p>
+
+        <div v-if="!allSipPlans.length" class="fd-sipEmpty">
+          <p v-if="allFundOptions.length">还没有设置定投计划，配好后不用再天天手动校准加钱。</p>
+          <p v-else>请先在方向卡片中点「+ 加标的」添加基金，再设置定时定投。</p>
+          <button
+            v-if="allFundOptions.length"
+            type="button"
+            class="primary compactBtn"
+            @click="openSipEditor(null)"
+          >
+            + 设置第一笔定投
+          </button>
+        </div>
+
+        <div v-else class="fd-sipList">
+          <div v-for="sp in allSipPlans" :key="sp.id" class="fd-sipCard" :class="{ paused: !sp.enabled }">
+            <div class="fd-sipTop">
+              <div class="fd-sipTitle">
+                <strong>{{ sp.item_name }}</strong>
+                <span>{{ poolShortName(sp.pool_name) }}</span>
+              </div>
+              <van-switch
+                :model-value="sp.enabled"
+                size="20px"
+                :disabled="busy"
+                @update:model-value="(val: boolean) => toggleSipEnabled(sp, val)"
+              />
+            </div>
+            <div class="fd-sipMid">
+              <b>¥{{ shortMoney(sp.amount) }} / {{ sp.schedule_label }}</b>
+              <span class="fd-sipStat" :class="sp.enabled ? 'on' : 'off'">
+                {{ sp.enabled ? '生效中' : '已暂停' }}
+              </span>
+            </div>
+            <div class="fd-sipFoot">
+              <span>
+                下次 {{ sp.next_run_date.slice(5) }}
+                <template v-if="sp.total_runs > 0"> · 已记 {{ sp.total_runs }} 期（¥{{ shortMoney(sp.total_invested) }}）</template>
+                <template v-else> · 待首次自动记账</template>
+              </span>
+              <button type="button" class="fd-tinyBtn" @click="openSipEditor(sp)">编辑</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </van-popup>
+
+    <!-- 弹窗：新建 / 编辑定时定投 -->
+    <van-popup
+      :show="sipFormOpen"
+      position="bottom"
+      round
+      safe-area-inset-bottom
+      :style="{ maxHeight: '92dvh' }"
+      @click-overlay="!busy && (sipFormOpen = false)"
+    >
+      <form class="sheet" novalidate @submit.prevent="saveSipPlan">
+        <div class="sectionTitle">
+          <h2>{{ sipEditing ? '编辑定投计划' : '新建定投计划' }}</h2>
+          <button type="button" class="iconBtn" aria-label="关闭" @click="sipFormOpen = false">
+            <van-icon aria-hidden="true" name="cross" />
+          </button>
+        </div>
+
+        <label>定投标的
+          <select
+            v-model.number="sipForm.fund_item_id"
+            @change="!sipEditing && (sipForm.start_date = defaultSipStartDate(sipForm.fund_item_id))"
+          >
+            <option v-for="opt in allFundOptions" :key="opt.id" :value="opt.id">
+              {{ opt.poolName }} · {{ opt.name }}
+            </option>
+          </select>
+        </label>
+
+        <div class="fd-typeSeg" role="radiogroup" aria-label="定投周期">
+          <button type="button" :class="{ active: sipForm.frequency === 'DAILY' }" @click="sipForm.frequency = 'DAILY'">每交易日</button>
+          <button type="button" :class="{ active: sipForm.frequency === 'WEEKLY' }" @click="sipForm.frequency = 'WEEKLY'">每周</button>
+          <button type="button" :class="{ active: sipForm.frequency === 'BIWEEKLY' }" @click="sipForm.frequency = 'BIWEEKLY'">每两周</button>
+          <button type="button" :class="{ active: sipForm.frequency === 'MONTHLY' }" @click="sipForm.frequency = 'MONTHLY'">每月</button>
+        </div>
+
+        <div v-if="sipForm.frequency === 'WEEKLY' || sipForm.frequency === 'BIWEEKLY'" class="fd-weekChips">
+          <button
+            v-for="wd in [
+              { v: 1, t: '周一' },
+              { v: 2, t: '周二' },
+              { v: 3, t: '周三' },
+              { v: 4, t: '周四' },
+              { v: 5, t: '周五' },
+            ]"
+            :key="wd.v"
+            type="button"
+            :class="{ active: sipForm.weekday === wd.v }"
+            @click="sipForm.weekday = wd.v"
+          >
+            {{ wd.t }}
+          </button>
+        </div>
+
+        <div v-if="sipForm.frequency === 'MONTHLY'" class="fd-monthBox">
+          <label>每月几号扣款（1~31，遇月末自动取月末，遇休市顺延）
+            <input v-model="sipForm.day_of_month" type="number" step="1" min="1" max="31" inputmode="numeric" />
+          </label>
+          <div class="quickChips" style="margin-top: 0">
+            <button type="button" class="chipBtn" @click="sipForm.day_of_month = '1'">1号</button>
+            <button type="button" class="chipBtn" @click="sipForm.day_of_month = '10'">10号</button>
+            <button type="button" class="chipBtn" @click="sipForm.day_of_month = '15'">15号</button>
+            <button type="button" class="chipBtn" @click="sipForm.day_of_month = '25'">25号</button>
+            <button type="button" class="chipBtn" @click="sipForm.day_of_month = '31'">月末</button>
+          </div>
+        </div>
+
+        <label>每期金额（元）
+          <input v-model="sipForm.amount" type="text" inputmode="decimal" autocomplete="off" placeholder="如 100" />
+        </label>
+        <div class="quickChips" style="margin-top: -6px">
+          <button type="button" class="chipBtn" @click="sipForm.amount = '50'">¥50</button>
+          <button type="button" class="chipBtn" @click="sipForm.amount = '100'">¥100</button>
+          <button type="button" class="chipBtn" @click="sipForm.amount = '200'">¥200</button>
+          <button type="button" class="chipBtn" @click="sipForm.amount = '500'">¥500</button>
+          <button type="button" class="chipBtn" @click="sipForm.amount = '1000'">¥1000</button>
+          <button
+            v-if="selectedSipOption && selectedSipOption.layerAmount > 0"
+            type="button"
+            class="chipBtn"
+            @click="sipForm.amount = String(selectedSipOption.layerAmount)"
+          >
+            1层(¥{{ shortMoney(selectedSipOption.layerAmount) }})
+          </button>
+        </div>
+
+        <div class="fd-startRow">
+          <label style="flex: 1; margin-bottom: 0">首次生效日
+            <input v-model="sipForm.start_date" type="date" />
+          </label>
+          <div class="fd-startQuick">
+            <button
+              type="button"
+              class="chipBtn"
+              :class="{ activeChip: sipForm.start_date === todayDate }"
+              @click="sipForm.start_date = todayDate"
+            >
+              今天
+            </button>
+            <button
+              type="button"
+              class="chipBtn"
+              :class="{ activeChip: sipForm.start_date === selectedSipNextDate }"
+              @click="sipForm.start_date = selectedSipNextDate"
+            >
+              下一交易日
+            </button>
+          </div>
+        </div>
+        <p v-if="selectedSipOption?.marketHoliday" class="fd-alignTip" style="margin: 5px 0 6px; color: #b45309; font-weight: 600">
+          今日为{{ selectedSipOption.marketHoliday }}，该境外 QDII 定投将自动顺延至 {{ selectedSipNextDate.slice(5) }}（下一个共同交易日）。
+        </p>
+        <p class="fd-alignTip" style="margin: 4px 0 12px; color: #64748b">
+          若今日已校准过持仓请选「下一交易日」，避免今天重复加钱；遇 A股 或 港股/美股圣诞节等境外休市日都会自动顺延。
+        </p>
+
+        <label>备注 <small>选填</small><input v-model="sipForm.note" maxlength="100" placeholder="如 支付宝自动定投" /></label>
+        <div v-if="sipEditing" class="line">
+          <span>启用此定投计划</span>
+          <van-switch v-model="sipForm.enabled" size="22px" />
+        </div>
+
+        <p v-if="modalError" class="fd-modalErr" role="alert">{{ modalError }}</p>
+        <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : sipEditing ? '保存定投修改' : '开启自动定投' }}</button>
+        <button v-if="sipEditing" type="button" class="fd-dangerBtn wide" :disabled="busy" @click="removeSipPlan(sipEditing)">
+          <van-icon aria-hidden="true" name="delete-o" />
+          <span>删除此定投计划</span>
+        </button>
+      </form>
     </van-popup>
   </section>
 </template>

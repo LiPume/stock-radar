@@ -76,7 +76,7 @@ class FundItemCreate(FundPayload):
     pool_id: int = Field(ge=1)
     name: str = Field(min_length=1, max_length=120)
     asset_type: Literal["OFF_FUND", "ETF", "A_STOCK", "HK_STOCK"] = "OFF_FUND"
-    market: Literal["CN", "HK"] | None = None
+    market: Literal["CN", "HK", "US"] | None = None
     confirm_days: int | None = Field(default=None, ge=0, le=5)
     position_ratio: float | None = Field(default=None, gt=0.05, le=1.2)
     fund_code: str = Field(default="", max_length=32)
@@ -94,7 +94,7 @@ class FundItemPatch(FundPayload):
     pool_id: int | None = Field(default=None, ge=1)
     name: str | None = Field(default=None, min_length=1, max_length=120)
     asset_type: Literal["OFF_FUND", "ETF", "A_STOCK", "HK_STOCK"] | None = None
-    market: Literal["CN", "HK"] | None = None
+    market: Literal["CN", "HK", "US"] | None = None
     confirm_days: int | None = Field(default=None, ge=0, le=5)
     position_ratio: float | None = Field(default=None, gt=0.05, le=1.2)
     fund_code: str | None = Field(default=None, max_length=32)
@@ -148,6 +148,30 @@ class TransactionPatch(FundPayload):
     min_hold_days: int | None = Field(default=None, ge=0, le=365)
     note: str | None = Field(default=None, max_length=300)
     update_value: bool = False
+
+
+class SipPlanCreate(FundPayload):
+    fund_item_id: int = Field(ge=1)
+    amount: float = Field(gt=0, le=10_000_000)
+    frequency: Literal["DAILY", "WEEKLY", "BIWEEKLY", "MONTHLY"] = "WEEKLY"
+    weekday: int = Field(default=1, ge=1, le=5)
+    day_of_month: int = Field(default=1, ge=1, le=31)
+    start_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    min_hold_days: int | None = Field(default=None, ge=0, le=365)
+    note: str = Field(default="", max_length=200)
+    enabled: bool = True
+
+
+class SipPlanPatch(FundPayload):
+    fund_item_id: int | None = Field(default=None, ge=1)
+    amount: float | None = Field(default=None, gt=0, le=10_000_000)
+    frequency: Literal["DAILY", "WEEKLY", "BIWEEKLY", "MONTHLY"] | None = None
+    weekday: int | None = Field(default=None, ge=1, le=5)
+    day_of_month: int | None = Field(default=None, ge=1, le=31)
+    start_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    min_hold_days: int | None = Field(default=None, ge=0, le=365)
+    note: str | None = Field(default=None, max_length=200)
+    enabled: bool | None = None
 
 
 class FundSettingsInput(FundPayload):
@@ -453,6 +477,45 @@ def create_fund_router(require_fund_user, envelope) -> APIRouter:
         if not svc(request).delete_transaction(tx_id, adjust_value=adjust_value, user_id=user_id):
             raise HTTPException(404, "未找到该笔交易记录")
         return envelope(request, {"id": tx_id})
+
+    @authed.post("/sips", status_code=201)
+    def create_sip(
+        request: Request,
+        payload: SipPlanCreate,
+        user_id: int = Depends(require_fund_user),
+    ):
+        try:
+            row = svc(request).create_sip_plan(payload.model_dump(), user_id=user_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if row is None:
+            raise HTTPException(404, "未找到该基金记录")
+        return envelope(request, row)
+
+    @authed.patch("/sips/{sip_id}")
+    def patch_sip(
+        request: Request,
+        sip_id: int,
+        payload: SipPlanPatch,
+        user_id: int = Depends(require_fund_user),
+    ):
+        try:
+            row = svc(request).update_sip_plan(sip_id, payload.model_dump(exclude_unset=True), user_id=user_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if row is None:
+            raise HTTPException(404, "未找到该定投计划")
+        return envelope(request, row)
+
+    @authed.delete("/sips/{sip_id}")
+    def delete_sip(
+        request: Request,
+        sip_id: int,
+        user_id: int = Depends(require_fund_user),
+    ):
+        if not svc(request).delete_sip_plan(sip_id, user_id=user_id):
+            raise HTTPException(404, "未找到该定投计划")
+        return envelope(request, {"id": sip_id, "dashboard": svc(request).dashboard(user_id=user_id)})
 
     @authed.get("/settings")
     def get_settings(request: Request, user_id: int = Depends(require_fund_user)):

@@ -65,8 +65,30 @@ export interface FundTx {
 }
 
 export type AssetType = 'OFF_FUND' | 'ETF' | 'A_STOCK' | 'HK_STOCK'
-export type MarketSession = 'CN' | 'HK'
+export type MarketSession = 'CN' | 'HK' | 'US'
 export type MarketPhase = 'PRE_OPEN' | 'TRADING' | 'CLOSED' | 'HOLIDAY'
+export type SipFrequency = 'DAILY' | 'WEEKLY' | 'BIWEEKLY' | 'MONTHLY'
+
+export interface FundSipPlan {
+  id: number
+  fund_item_id: number
+  item_name: string
+  pool_name: string
+  market?: MarketSession
+  amount: number
+  frequency: SipFrequency
+  weekday: number
+  day_of_month: number
+  schedule_label: string
+  start_date: string
+  next_run_date: string
+  last_run_date: string | null
+  min_hold_days: number | null
+  total_runs: number
+  total_invested: number
+  note: string
+  enabled: boolean
+}
 
 export interface LookupAssetItem {
   asset_type: AssetType
@@ -140,6 +162,9 @@ export interface FundItemView {
   synced_at: string | null
   quote: FundQuoteInfo
   transactions: FundTx[]
+  sip_plans?: FundSipPlan[]
+  market_holiday?: string | null
+  next_sip_trading_date?: string
 }
 
 export interface FundPoolView {
@@ -160,9 +185,9 @@ export interface FundPoolView {
     rules: PoolRules
     notes: string
     enabled: boolean
-    market?: 'CN' | 'HK' | 'MIXED'
+    market?: 'CN' | 'HK' | 'US' | 'MIXED'
   }
-  pool_market?: 'CN' | 'HK' | 'MIXED'
+  pool_market?: 'CN' | 'HK' | 'US' | 'MIXED'
   pool_phase?: MarketPhase
   metrics: {
     current_value: number
@@ -242,6 +267,7 @@ export interface FundReportRecord {
 export interface FundDashboardData {
   as_of: string
   trade_date: string
+  next_trading_date?: string
   is_trading_day: boolean
   market_phase?: MarketPhase
   hk_market_phase?: MarketPhase
@@ -259,8 +285,10 @@ export interface FundDashboardData {
     all_settled_today?: boolean
     action_count: number
     error_count: number
+    active_sip_count?: number
   }
   pools: FundPoolView[]
+  sip_plans?: FundSipPlan[]
   settings: FundSettings
   status: {
     sendkey_configured: boolean
@@ -375,6 +403,24 @@ export const fundApi = {
     api(`/funds/transactions/${txId}`, 'PATCH', body, { timeoutMs: 10000, retries: 1 }),
   deleteTx: (txId: number, adjustValue = false) =>
     api(`/funds/transactions/${txId}?adjust_value=${adjustValue ? 'true' : 'false'}`, 'DELETE', undefined, { timeoutMs: 12000 }),
+  createSip: (body: {
+    fund_item_id: number
+    amount: number
+    frequency: SipFrequency
+    weekday?: number
+    day_of_month?: number
+    start_date?: string
+    min_hold_days?: number | null
+    note?: string
+    enabled?: boolean
+  }) => api<FundSipPlan & { dashboard?: FundDashboardData }>('/funds/sips', 'POST', body, { timeoutMs: 12000 }),
+  patchSip: (id: number, body: Record<string, unknown>) =>
+    api<FundSipPlan & { dashboard?: FundDashboardData }>(`/funds/sips/${id}`, 'PATCH', body, {
+      timeoutMs: 10000,
+      retries: 1,
+    }),
+  deleteSip: (id: number) =>
+    api<{ id: number; dashboard?: FundDashboardData }>(`/funds/sips/${id}`, 'DELETE', undefined, { timeoutMs: 12000 }),
   updateSettings: (body: FundSettings) =>
     api<FundSettings>('/funds/settings', 'PUT', body, { timeoutMs: 10000, retries: 1 }),
 }

@@ -227,7 +227,32 @@ class FundTransaction(FundBase):
     remaining_amount: Mapped[float] = mapped_column(Float, default=0.0)
     min_hold_days: Mapped[int] = mapped_column(Integer, default=7)
     note: Mapped[str] = mapped_column(Text, default="")
+    sip_key: Mapped[str | None] = mapped_column(String(80), nullable=True, unique=True)
     created_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+
+
+class FundSipPlan(FundBase):
+    """Recurring auto-bookkeeping SIP plan (daily / weekly / biweekly / monthly, CN holiday-deferred)."""
+
+    __tablename__ = "fund_sip_plans"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("fund_users.id", ondelete="CASCADE"), index=True)
+    fund_item_id: Mapped[int] = mapped_column(ForeignKey("fund_items.id", ondelete="CASCADE"), index=True)
+    amount: Mapped[float] = mapped_column(Float)
+    frequency: Mapped[str] = mapped_column(String(16), default="WEEKLY")  # DAILY | WEEKLY | BIWEEKLY | MONTHLY
+    weekday: Mapped[int] = mapped_column(Integer, default=1)  # 1=Mon .. 5=Fri
+    day_of_month: Mapped[int] = mapped_column(Integer, default=1)  # 1..31
+    start_date: Mapped[str] = mapped_column(String(16))  # YYYY-MM-DD
+    next_run_date: Mapped[str] = mapped_column(String(16), index=True)  # YYYY-MM-DD
+    last_run_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    min_hold_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_runs: Mapped[int] = mapped_column(Integer, default=0)
+    total_invested: Mapped[float] = mapped_column(Float, default=0.0)
+    note: Mapped[str] = mapped_column(Text, default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
+    updated_at: Mapped[str] = mapped_column(String(40), default=fund_timestamp)
 
 
 class FundQuote(FundBase):
@@ -368,6 +393,7 @@ class FundDB:
         with self.engine.begin() as conn:
             item_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(fund_items)").fetchall()}
             quote_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(fund_quotes)").fetchall()}
+            tx_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(fund_transactions)").fetchall()}
 
             added_item_meta = False
             if "asset_type" not in item_cols:
@@ -392,6 +418,36 @@ class FundDB:
                 conn.exec_driver_sql("ALTER TABLE fund_quotes ADD COLUMN quote_kind VARCHAR(24) NOT NULL DEFAULT 'MARKET'")
             if "detail" not in quote_cols:
                 conn.exec_driver_sql("ALTER TABLE fund_quotes ADD COLUMN detail VARCHAR(200) NOT NULL DEFAULT ''")
+
+            if "sip_key" not in tx_cols:
+                conn.exec_driver_sql("ALTER TABLE fund_transactions ADD COLUMN sip_key VARCHAR(80)")
+            conn.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_fund_tx_sip_key ON fund_transactions (sip_key) WHERE sip_key IS NOT NULL"
+            )
+
+            # Classify existing US/global QDII off-exchange funds (e.g. Nasdaq/S&P 500) as market='US'
+            # so US exchange holidays (Christmas, Thanksgiving, July 4, etc.) defer SIP cleanly.
+            us_etfs = {
+                "159941.SZ", "513100.SH", "513500.SH", "159655.SZ", "513300.SH",
+                "513110.SH", "159632.SZ", "159509.SZ", "513870.SH", "513650.SH",
+                "159612.SZ", "513400.SH",
+            }
+            us_keywords = ("纳斯达克", "纳指", "标普", "美股", "道琼斯", "美国", "S&P", "NASDAQ", "NDX", "费城半导体", "全球科技")
+            existing_items = conn.exec_driver_sql(
+                "SELECT id, name, asset_type, market, proxy_etf_code FROM fund_items"
+            ).fetchall()
+            for row_id, name, asset_type, mkt, proxy_code in existing_items:
+                if (asset_type or "OFF_FUND").upper() != "OFF_FUND":
+                    continue
+                if (mkt or "CN").upper() == "US":
+                    continue
+                nm_u = (name or "").upper()
+                pc_u = (proxy_code or "").upper()
+                if pc_u in us_etfs or any(k in nm_u for k in us_keywords):
+                    conn.exec_driver_sql(
+                        "UPDATE fund_items SET market='US', confirm_days=2 WHERE id=?",
+                        (row_id,),
+                    )
 
             if added_item_meta:
                 rows = conn.exec_driver_sql(

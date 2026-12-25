@@ -31,6 +31,7 @@ from .db import (
     FundQuote,
     FundReport,
     FundSession,
+    FundSipPlan,
     FundTransaction,
     FundUser,
     fund_timestamp,
@@ -39,10 +40,19 @@ from .engine import (
     PoolConfig,
     _resolve_item_quote,
     compute_fifo_remainings,
+    compute_next_sip_date,
+    current_or_next_market_day,
     current_or_prev_trading_day,
     estimate_confirm_date,
     evaluate_pool,
+    format_sip_schedule,
     is_cn_trading_day,
+    is_hk_trading_day,
+    is_market_sip_day,
+    is_us_trading_day,
+    market_holiday_reason,
+    next_market_trading_day,
+    next_trading_day,
     normalize_rules,
     prev_trading_day,
 )
@@ -122,6 +132,7 @@ class FundService:
             self.scheduler_enabled = scheduler_enabled
         self.scheduler: BackgroundScheduler | None = None
         self._lock = Lock()
+        self._sip_lock = Lock()
         self._auth_lock = Lock()
         self._auth_attempts: deque[tuple[float, str]] = deque()
         self._hasher = PasswordHasher()
@@ -130,6 +141,17 @@ class FundService:
         self.db.initialize(seed=True, now=self.clock())
         if self.scheduler_enabled:
             self.scheduler = BackgroundScheduler(timezone=SHANGHAI)
+            self.scheduler.add_job(
+                self.scheduled_sip_tick,
+                "cron",
+                id="fund_sip_auto_book",
+                day_of_week="mon-fri",
+                hour="9,14",
+                minute="35",
+                coalesce=True,
+                max_instances=1,
+                misfire_grace_time=1200,
+            )
             self.scheduler.add_job(
                 self.scheduled_tick,
                 "cron",
@@ -492,6 +514,9 @@ class FundService:
                 if item_ids
                 else []
             )
+            sips = session.scalars(
+                select(FundSipPlan).where(FundSipPlan.user_id == user_id).order_by(FundSipPlan.id)
+            ).all()
             return {
                 "exported_at": now,
                 "user": {
@@ -505,6 +530,7 @@ class FundService:
                 "pools": [self._row_dict(p) for p in pools],
                 "items": [self._row_dict(i) for i in items],
                 "transactions": [self._row_dict(t) for t in txs],
+                "sip_plans": [self._row_dict(s) for s in sips],
             }
 
     def delete_user_account(self, user_id: int, password: str) -> None:
@@ -886,12 +912,143 @@ class FundService:
                 settled_count += 1
         return settled_count
 
+    def scheduled_sip_tick(self) -> list[dict]:
+        """Scheduled trigger to auto-book due SIP plans for all users on CN trading days."""
+        return self.process_due_sips(self.clock())
+
+    def process_due_sips(self, now: datetime | None = None, *, user_id: int | None = None) -> list[dict]:
+        """Idempotently execute all due recurring SIP plans into BUY transactions & current_value.
+
+        - Pure bookkeeping mirroring the user's Alipay/brokerage SIP; never places real orders.
+        - Runs today's due plans once CN market opens (>= 09:30 on a CN trading day), and catches up
+          any earlier missed trading days (capped at 60 runs/plan/tick for safety).
+        - Strictly idempotent via unique `sip_key` (`sip-{plan.id}-{YYYY-MM-DD}`).
+        """
+        local_now = (now or self.clock()).astimezone(SHANGHAI)
+        today = local_now.date()
+        today_str = today.isoformat()
+        is_trading, _ = is_cn_trading_day(today)
+        now_min = local_now.hour * 60 + local_now.minute
+        cutoff_str = today_str if (is_trading and now_min >= 9 * 60 + 30) else (today - timedelta(days=1)).isoformat()
+        stamp = local_now.isoformat(timespec="seconds")
+        executed: list[dict] = []
+
+        with self._sip_lock:
+            with self.db.sessions() as probe:
+                q = select(FundSipPlan.id).where(
+                    FundSipPlan.enabled.is_(True),
+                    FundSipPlan.next_run_date <= cutoff_str,
+                )
+                if user_id is not None:
+                    q = q.where(FundSipPlan.user_id == user_id)
+                due_ids = list(probe.scalars(q).all())
+            if not due_ids:
+                return executed
+
+            with self.db.sessions.begin() as session:
+                plans = session.scalars(
+                    select(FundSipPlan).where(FundSipPlan.id.in_(due_ids)).order_by(FundSipPlan.id)
+                ).all()
+                touched_items: set[int] = set()
+                for plan in plans:
+                    if not plan.enabled:
+                        continue
+                    item = session.get(FundItem, plan.fund_item_id)
+                    if item is None or not item.enabled:
+                        continue
+                    start_dt = date.fromisoformat(plan.start_date)
+                    cdays = int(item.confirm_days) if item.confirm_days is not None else 1
+                    mhd = (
+                        int(plan.min_hold_days)
+                        if plan.min_hold_days is not None
+                        else (
+                            int(item.default_hold_days)
+                            if item.default_hold_days is not None
+                            else (0 if (item.asset_type or "OFF_FUND") != "OFF_FUND" else 7)
+                        )
+                    )
+                    sched_label = format_sip_schedule(
+                        plan.frequency, weekday=plan.weekday, day_of_month=plan.day_of_month
+                    )
+                    amount = round(max(0.0, float(plan.amount)), 2)
+                    if amount <= 0:
+                        continue
+
+                    iterations = 0
+                    item_market = (item.market or "CN").upper()
+                    while plan.next_run_date <= cutoff_str and iterations < 60:
+                        iterations += 1
+                        run_dt = date.fromisoformat(plan.next_run_date)
+                        # Guard against overseas (US/HK Christmas, Thanksgiving, Good Friday, etc.) or CN holidays
+                        if not is_market_sip_day(run_dt, item_market):
+                            deferred = current_or_next_market_day(run_dt, item_market)
+                            plan.next_run_date = deferred.isoformat()
+                            plan.updated_at = stamp
+                            if plan.next_run_date > cutoff_str:
+                                break
+                            continue
+                        run_str = run_dt.isoformat()
+                        skey = f"sip-{plan.id}-{run_str}"
+                        existing_tx = session.scalar(
+                            select(FundTransaction.id).where(FundTransaction.sip_key == skey)
+                        )
+                        if existing_tx is None:
+                            confirm_str = estimate_confirm_date(run_dt, True, confirm_days=cdays).isoformat()
+                            note_text = f"自动定投 · {sched_label}"
+                            if plan.note:
+                                note_text = f"{note_text}（{plan.note}）"
+                            tx = FundTransaction(
+                                fund_item_id=item.id,
+                                direction="BUY",
+                                trade_date=run_str,
+                                before_cutoff=True,
+                                confirm_date=confirm_str,
+                                amount=amount,
+                                remaining_amount=amount,
+                                min_hold_days=mhd,
+                                note=note_text,
+                                sip_key=skey,
+                                created_at=stamp,
+                            )
+                            session.add(tx)
+                            item.current_value = round(float(item.current_value) + amount, 2)
+                            item.updated_at = stamp
+                            touched_items.add(item.id)
+                            plan.last_run_date = run_str
+                            plan.total_runs = int(plan.total_runs or 0) + 1
+                            plan.total_invested = round(float(plan.total_invested or 0.0) + amount, 2)
+                            executed.append(
+                                {
+                                    "plan_id": plan.id,
+                                    "fund_item_id": item.id,
+                                    "trade_date": run_str,
+                                    "amount": amount,
+                                }
+                            )
+                        next_dt = compute_next_sip_date(
+                            plan.frequency,
+                            start_dt,
+                            weekday=plan.weekday,
+                            day_of_month=plan.day_of_month,
+                            after_date=run_dt,
+                            market=item_market,
+                        )
+                        plan.next_run_date = next_dt.isoformat()
+                        plan.updated_at = stamp
+
+                if touched_items:
+                    session.flush()
+                    for iid in touched_items:
+                        self._recompute_item_lots(session, iid)
+        return executed
+
     def scheduled_tick(self) -> dict | None:
         """Multi-user shared-quote scheduler: one shared fetch, independent per-user reports."""
         now = self.clock().astimezone(SHANGHAI)
         is_trading, _covered = is_cn_trading_day(now.date())
         if not is_trading:
             return None
+        self.process_due_sips(now)
         today = now.date().isoformat()
         now_minute = now.hour * 60 + now.minute
 
@@ -945,6 +1102,7 @@ class FundService:
         is_trading, _covered = is_cn_trading_day(now.date())
         if not is_trading:
             return None
+        self.process_due_sips(now)
         with self.db.sessions() as session:
             items = session.scalars(select(FundItem).where(FundItem.enabled.is_(True))).all()
         self._refresh_items(items, now, force=True)
@@ -1155,36 +1313,95 @@ class FundService:
             force=True,
         )
 
+    def _sip_view(self, plan: FundSipPlan, item_name: str, pool_name: str, item_market: str = "CN") -> dict:
+        return {
+            "id": plan.id,
+            "fund_item_id": plan.fund_item_id,
+            "item_name": item_name,
+            "pool_name": pool_name,
+            "market": item_market,
+            "amount": round(float(plan.amount), 2),
+            "frequency": plan.frequency,
+            "weekday": int(plan.weekday),
+            "day_of_month": int(plan.day_of_month),
+            "schedule_label": format_sip_schedule(
+                plan.frequency, weekday=plan.weekday, day_of_month=plan.day_of_month
+            ),
+            "start_date": plan.start_date,
+            "next_run_date": plan.next_run_date,
+            "last_run_date": plan.last_run_date,
+            "min_hold_days": plan.min_hold_days,
+            "total_runs": int(plan.total_runs or 0),
+            "total_invested": round(float(plan.total_invested or 0.0), 2),
+            "note": plan.note or "",
+            "enabled": bool(plan.enabled),
+        }
+
     def dashboard(self, user_id: int | None = None) -> dict:
         uid = user_id if user_id is not None else self.get_owner_id()
         now = self.clock().astimezone(SHANGHAI)
+        self.process_due_sips(now, user_id=uid)
         with self.db.sessions() as session:
             user = session.get(FundUser, uid)
             if user is None:
                 raise FundAuthError(404, "账号不存在")
             quotes = self._load_quotes_map(session)
-            is_open, calendar_covered = is_cn_trading_day(now.date())
+            today_d = now.date()
+            is_open, calendar_covered = is_cn_trading_day(today_d)
+            hk_open = is_hk_trading_day(today_d)
+            us_open = is_us_trading_day(today_d)
             now_min = now.hour * 60 + now.minute
             if not is_open:
                 market_phase = "HOLIDAY"
-                hk_market_phase = "HOLIDAY"
             elif now_min < 9 * 60 + 30:
                 market_phase = "PRE_OPEN"
-                hk_market_phase = "PRE_OPEN"
             else:
                 market_phase = "TRADING" if now_min < 15 * 60 else "CLOSED"
+
+            if not hk_open:
+                hk_market_phase = "HOLIDAY"
+            elif now_min < 9 * 60 + 30:
+                hk_market_phase = "PRE_OPEN"
+            else:
                 hk_market_phase = "TRADING" if now_min < 16 * 60 else "CLOSED"
 
-            prefer_hk = is_open and now_min >= 15 * 60
-            pools = self._evaluate_user(session, uid, now.date(), quotes, prefer_hk_index=prefer_hk)
+            us_market_phase = "HOLIDAY" if not us_open else market_phase
+
+            prefer_hk = is_open and hk_open and now_min >= 15 * 60
+            pools = self._evaluate_user(session, uid, today_d, quotes, prefer_hk_index=prefer_hk)
+            item_meta: dict[int, tuple[str, str, str]] = {}
             for p in pools:
                 pm = p.get("pool_market") or "CN"
                 if pm == "HK":
                     p["pool_phase"] = hk_market_phase
+                elif pm == "US":
+                    p["pool_phase"] = us_market_phase
                 elif pm == "MIXED":
-                    p["pool_phase"] = "TRADING" if ("TRADING" in (market_phase, hk_market_phase)) else hk_market_phase
+                    p["pool_phase"] = "TRADING" if ("TRADING" in (market_phase, hk_market_phase)) else market_phase
                 else:
                     p["pool_phase"] = market_phase
+                for it in p["items"]:
+                    imkt = (it.get("market") or "CN").upper()
+                    item_meta[int(it["id"])] = (it["name"], p["pool"]["name"], imkt)
+                    it["sip_plans"] = []
+                    it["market_holiday"] = market_holiday_reason(today_d, imkt)
+                    it["next_sip_trading_date"] = next_market_trading_day(today_d, imkt).isoformat()
+
+            raw_sips = session.scalars(
+                select(FundSipPlan)
+                .where(FundSipPlan.user_id == uid)
+                .order_by(FundSipPlan.enabled.desc(), FundSipPlan.id.asc())
+            ).all()
+            sip_views: list[dict] = []
+            sips_by_item: dict[int, list[dict]] = {}
+            for sp in raw_sips:
+                iname, pname, imkt = item_meta.get(int(sp.fund_item_id), ("未知标的", "", "CN"))
+                sv = self._sip_view(sp, iname, pname, imkt)
+                sip_views.append(sv)
+                sips_by_item.setdefault(int(sp.fund_item_id), []).append(sv)
+            for p in pools:
+                for it in p["items"]:
+                    it["sip_plans"] = sips_by_item.get(int(it["id"]), [])
 
             latest_report = session.scalar(
                 select(FundReport).where(FundReport.user_id == uid).order_by(FundReport.id.desc()).limit(1)
@@ -1207,11 +1424,13 @@ class FundService:
                 "all_settled_today": bool(enabled) and all(p["metrics"]["all_settled_today"] for p in enabled),
                 "action_count": sum(1 for p in enabled if p["decision"]["has_action"]),
                 "error_count": sum(1 for p in enabled if p["decision"]["action"] == "DATA_UNAVAILABLE"),
+                "active_sip_count": sum(1 for s in sip_views if s["enabled"]),
             }
             profile = self._user_profile_dict(user)
             return {
                 "as_of": now.isoformat(timespec="seconds"),
                 "trade_date": now.date().isoformat(),
+                "next_trading_date": next_trading_day(now.date()).isoformat(),
                 "is_trading_day": is_open,
                 "market_phase": market_phase,
                 "hk_market_phase": hk_market_phase,
@@ -1219,6 +1438,7 @@ class FundService:
                 "user": profile,
                 "summary": summary,
                 "pools": pools,
+                "sip_plans": sip_views,
                 "settings": {
                     "notifications_enabled": bool(user.notifications_enabled),
                     "report_time": user.report_time,
@@ -1339,6 +1559,8 @@ class FundService:
             # always succeeds cleanly even on migrated SQLite schemas.
             item_ids = list(session.scalars(select(FundItem.id).where(FundItem.pool_id == pool.id)).all())
             if item_ids:
+                for sp in session.scalars(select(FundSipPlan).where(FundSipPlan.fund_item_id.in_(item_ids))).all():
+                    session.delete(sp)
                 for tx in session.scalars(select(FundTransaction).where(FundTransaction.fund_item_id.in_(item_ids))).all():
                     session.delete(tx)
                 for it in session.scalars(select(FundItem).where(FundItem.id.in_(item_ids))).all():
@@ -1489,7 +1711,163 @@ class FundService:
             item = self._get_owned_item(session, item_id, uid)
             if item is None:
                 return False
+            for sp in session.scalars(select(FundSipPlan).where(FundSipPlan.fund_item_id == item.id)).all():
+                session.delete(sp)
+            for tx in session.scalars(select(FundTransaction).where(FundTransaction.fund_item_id == item.id)).all():
+                session.delete(tx)
             session.delete(item)
+            return True
+
+    # ------------------------------------------------------------------
+    # Recurring SIP auto-bookkeeping plans (tenant-scoped CRUD)
+    # ------------------------------------------------------------------
+
+    def create_sip_plan(self, data: dict, *, user_id: int | None = None) -> dict | None:
+        uid = user_id if user_id is not None else self.get_owner_id()
+        now_dt = self.clock().astimezone(SHANGHAI)
+        stamp = now_dt.isoformat(timespec="seconds")
+        freq = str(data.get("frequency") or "WEEKLY").upper()
+        weekday = max(1, min(5, int(data.get("weekday", 1))))
+        day_of_month = max(1, min(31, int(data.get("day_of_month", 1))))
+        amount = round(float(data["amount"]), 2)
+        if amount <= 0:
+            raise ValueError("定投金额必须大于 0")
+        start_dt = date.fromisoformat(data["start_date"]) if data.get("start_date") else now_dt.date()
+        if start_dt < now_dt.date() - timedelta(days=365):
+            raise ValueError("开始日期不能早于一年前")
+
+        with self.db.sessions.begin() as session:
+            item = self._get_owned_item(session, int(data["fund_item_id"]), uid)
+            if item is None:
+                return None
+            item_market = (item.market or "CN").upper()
+            next_dt = compute_next_sip_date(
+                freq, start_dt, weekday=weekday, day_of_month=day_of_month, market=item_market
+            )
+            plan = FundSipPlan(
+                user_id=uid,
+                fund_item_id=item.id,
+                amount=amount,
+                frequency=freq,
+                weekday=weekday,
+                day_of_month=day_of_month,
+                start_date=start_dt.isoformat(),
+                next_run_date=next_dt.isoformat(),
+                last_run_date=None,
+                min_hold_days=int(data["min_hold_days"]) if data.get("min_hold_days") is not None else None,
+                total_runs=0,
+                total_invested=0.0,
+                note=(data.get("note") or "").strip(),
+                enabled=bool(data.get("enabled", True)),
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            session.add(plan)
+            session.flush()
+            plan_id = int(plan.id)
+
+        # Immediately execute if enabled and start_date is already due today (after 09:30)
+        if bool(data.get("enabled", True)):
+            self.process_due_sips(now_dt, user_id=uid)
+
+        dash = self.dashboard(user_id=uid)
+        found = next((s for s in dash["sip_plans"] if s["id"] == plan_id), None)
+        return {**(found or {"id": plan_id}), "dashboard": dash}
+
+    def update_sip_plan(self, sip_id: int, data: dict, *, user_id: int | None = None) -> dict | None:
+        uid = user_id if user_id is not None else self.get_owner_id()
+        now_dt = self.clock().astimezone(SHANGHAI)
+        today = now_dt.date()
+        now_min = now_dt.hour * 60 + now_dt.minute
+        stamp = now_dt.isoformat(timespec="seconds")
+
+        with self.db.sessions.begin() as session:
+            plan = session.scalar(
+                select(FundSipPlan).where(FundSipPlan.id == sip_id, FundSipPlan.user_id == uid)
+            )
+            if plan is None:
+                return None
+            was_enabled = bool(plan.enabled)
+            schedule_changed = False
+
+            if "fund_item_id" in data and data["fund_item_id"] is not None:
+                item = self._get_owned_item(session, int(data["fund_item_id"]), uid)
+                if item is None:
+                    raise ValueError("所选标的不存在")
+                plan.fund_item_id = item.id
+            if "amount" in data and data["amount"] is not None:
+                amt = round(float(data["amount"]), 2)
+                if amt <= 0:
+                    raise ValueError("定投金额必须大于 0")
+                plan.amount = amt
+            if "frequency" in data and data["frequency"] is not None:
+                plan.frequency = str(data["frequency"]).upper()
+                schedule_changed = True
+            if "weekday" in data and data["weekday"] is not None:
+                plan.weekday = max(1, min(5, int(data["weekday"])))
+                schedule_changed = True
+            if "day_of_month" in data and data["day_of_month"] is not None:
+                plan.day_of_month = max(1, min(31, int(data["day_of_month"])))
+                schedule_changed = True
+            if "start_date" in data and data["start_date"] is not None:
+                sd = date.fromisoformat(data["start_date"])
+                if sd < today - timedelta(days=365):
+                    raise ValueError("开始日期不能早于一年前")
+                plan.start_date = sd.isoformat()
+                schedule_changed = True
+            if "min_hold_days" in data:
+                plan.min_hold_days = int(data["min_hold_days"]) if data["min_hold_days"] is not None else None
+            if "note" in data and data["note"] is not None:
+                plan.note = str(data["note"]).strip()
+            if "enabled" in data and data["enabled"] is not None:
+                plan.enabled = bool(data["enabled"])
+
+            resumed = (not was_enabled) and bool(plan.enabled)
+            start_dt = date.fromisoformat(plan.start_date)
+            last_dt = date.fromisoformat(plan.last_run_date) if plan.last_run_date else None
+            bound_item = session.get(FundItem, plan.fund_item_id)
+            item_market = ((bound_item.market if bound_item else None) or "CN").upper()
+            if resumed and not schedule_changed:
+                # Resuming after a pause never retroactively dumps skipped days during the pause.
+                resume_floor = today if now_min < 14 * 60 + 55 else (today + timedelta(days=1))
+                eff_after = max(last_dt, resume_floor - timedelta(days=1)) if last_dt else (resume_floor - timedelta(days=1))
+                plan.next_run_date = compute_next_sip_date(
+                    plan.frequency,
+                    start_dt,
+                    weekday=plan.weekday,
+                    day_of_month=plan.day_of_month,
+                    after_date=eff_after,
+                    market=item_market,
+                ).isoformat()
+            elif schedule_changed:
+                after = last_dt if (last_dt is not None and last_dt >= start_dt) else None
+                plan.next_run_date = compute_next_sip_date(
+                    plan.frequency,
+                    start_dt,
+                    weekday=plan.weekday,
+                    day_of_month=plan.day_of_month,
+                    after_date=after,
+                    market=item_market,
+                ).isoformat()
+            plan.updated_at = stamp
+            enabled_now = bool(plan.enabled)
+
+        if enabled_now:
+            self.process_due_sips(now_dt, user_id=uid)
+
+        dash = self.dashboard(user_id=uid)
+        found = next((s for s in dash["sip_plans"] if s["id"] == sip_id), None)
+        return {**(found or {"id": sip_id}), "dashboard": dash}
+
+    def delete_sip_plan(self, sip_id: int, *, user_id: int | None = None) -> bool:
+        uid = user_id if user_id is not None else self.get_owner_id()
+        with self.db.sessions.begin() as session:
+            plan = session.scalar(
+                select(FundSipPlan).where(FundSipPlan.id == sip_id, FundSipPlan.user_id == uid)
+            )
+            if plan is None:
+                return False
+            session.delete(plan)
             return True
 
     def sync_item_position(

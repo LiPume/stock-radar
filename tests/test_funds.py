@@ -1142,6 +1142,152 @@ class FundApiIsolationTest(unittest.TestCase):
                     rem_ids = [p["pool"]["id"] for p in dl.json()["data"]["dashboard"]["pools"]]
                     self.assertEqual(rem_ids, [p2_id])
 
+    def test_sip_auto_bookkeeping_overseas_holidays_and_pause_resume(self) -> None:
+        """Recurring SIP honors CN + US/HK overseas holidays (Christmas, Thanksgiving, Good Friday,
+        observed July 4), keeps today's new SIP out of today's return, is strictly idempotent,
+        never back-fills paused weeks on resume, and enforces multi-tenant isolation."""
+        from backend.app.funds.engine import (
+            compute_next_sip_date,
+            is_market_sip_day,
+            market_holiday_reason,
+        )
+
+        # 1. Overseas holiday calendar checks (2026-12-25 Christmas Day!)
+        xmas = date(2026, 12, 25)
+        self.assertTrue(is_market_sip_day(xmas, "CN"))
+        self.assertFalse(is_market_sip_day(xmas, "HK"))
+        self.assertFalse(is_market_sip_day(xmas, "US"))
+        self.assertEqual(market_holiday_reason(xmas, "HK"), "港股休市（圣诞节）")
+        self.assertEqual(market_holiday_reason(xmas, "US"), "美股休市（圣诞节）")
+        # Weekly Friday SIP starting on Christmas Day -> CN runs 12-25, US/HK defer to Monday 12-28
+        self.assertEqual(compute_next_sip_date("WEEKLY", xmas, weekday=5, market="CN"), date(2026, 12, 25))
+        self.assertEqual(compute_next_sip_date("WEEKLY", xmas, weekday=5, market="HK"), date(2026, 12, 28))
+        self.assertEqual(compute_next_sip_date("WEEKLY", xmas, weekday=5, market="US"), date(2026, 12, 28))
+        # US Thanksgiving (2026-11-26 Thu) & observed Independence Day (2026-07-03 Fri) & Good Friday (2026-04-03)
+        self.assertEqual(market_holiday_reason(date(2026, 11, 26), "US"), "美股休市（感恩节）")
+        self.assertEqual(compute_next_sip_date("WEEKLY", date(2026, 11, 26), weekday=4, market="US"), date(2026, 11, 27))
+        self.assertEqual(market_holiday_reason(date(2026, 7, 3), "US"), "美股休市（独立日）")
+        self.assertEqual(market_holiday_reason(date(2026, 4, 3), "HK"), "港股休市（耶稣受难日）")
+        self.assertEqual(market_holiday_reason(date(2026, 4, 3), "US"), "美股休市（耶稣受难日）")
+        # Monthly day_of_month=31 in Feb 2026 clamps to Feb 28 (Sat) -> defers to Mon 2026-03-02
+        self.assertEqual(compute_next_sip_date("MONTHLY", date(2026, 2, 1), day_of_month=31, market="CN"), date(2026, 3, 2))
+
+        # 2. Full API + scheduler E2E on Christmas Day (2026-12-25 10:00)
+        clock_box = {"now": datetime(2026, 12, 25, 10, 0, tzinfo=SHANGHAI)}
+
+        with TemporaryDirectory() as tmp:
+            stock_path = Path(tmp) / "stock.db"
+            fund_path = Path(tmp) / "fund.db"
+
+            def make_svc() -> FundService:
+                return FundService(
+                    FundDB(f"sqlite:///{fund_path}"),
+                    quote_fetcher=lambda syms, _now: {s: _quote(s, 1.0, 2.0) for s in syms},
+                    clock=lambda: clock_box["now"],
+                    scheduler_enabled=False,
+                )
+
+            app = create_app(
+                f"sqlite:///{stock_path}",
+                self.hash,
+                IdleScanner,
+                fund_service_factory=make_svc,
+            )
+            with TestClient(app) as client:
+                reg_a = client.post(
+                    "/api/v1/funds/auth/register",
+                    json={"phone": "13911112222", "password": "pass", "nickname": "A", "template": "blank"},
+                )
+                hdr_a = {"Authorization": f"Bearer {reg_a.json()['data']['access_token']}"}
+                reg_b = client.post(
+                    "/api/v1/funds/auth/register",
+                    json={"phone": "13911113333", "password": "pass", "nickname": "B", "template": "blank"},
+                )
+                hdr_b = {"Authorization": f"Bearer {reg_b.json()['data']['access_token']}"}
+
+                pool_res = client.post("/api/v1/funds/pools", headers=hdr_a, json={"name": "定投池", "total_budget": 10000})
+                pool_id = pool_res.json()["data"]["id"]
+
+                # CN fund + US Nasdaq QDII fund (auto-inferred market='US', confirm_days=2)
+                cn_item = client.post(
+                    "/api/v1/funds/items",
+                    headers=hdr_a,
+                    json={"pool_id": pool_id, "name": "易方达黄金联接C", "asset_type": "OFF_FUND", "fund_code": "002611", "current_value": 1000},
+                ).json()["data"]
+                us_item = client.post(
+                    "/api/v1/funds/items",
+                    headers=hdr_a,
+                    json={"pool_id": pool_id, "name": "广发纳斯达克100ETF联接(QDII)A", "asset_type": "OFF_FUND", "fund_code": "270042", "current_value": 2000},
+                ).json()["data"]
+                self.assertEqual(cn_item["market"], "CN")
+                self.assertEqual(us_item["market"], "US")
+                self.assertEqual(us_item["confirm_days"], 2)
+
+                # Create DAILY SIP ¥100 on CN fund starting 2026-12-25 -> runs IMMEDIATELY on 12-25!
+                sip_cn = client.post(
+                    "/api/v1/funds/sips",
+                    headers=hdr_a,
+                    json={"fund_item_id": cn_item["id"], "amount": 100, "frequency": "DAILY", "start_date": "2026-12-25"},
+                )
+                self.assertEqual(sip_cn.status_code, 201)
+                scn_data = sip_cn.json()["data"]
+                self.assertEqual(scn_data["total_runs"], 1)
+                self.assertEqual(scn_data["last_run_date"], "2026-12-25")
+                self.assertEqual(scn_data["next_run_date"], "2026-12-28")
+                cn_view = scn_data["dashboard"]["pools"][0]["items"][0]
+                self.assertEqual(cn_view["current_value"], 1100.0)
+                self.assertEqual(len(cn_view["transactions"]), 1)
+                self.assertEqual(cn_view["transactions"][0]["trade_date"], "2026-12-25")
+                self.assertEqual(cn_view["transactions"][0]["confirm_date"], "2026-12-28")
+
+                # Create DAILY SIP ¥200 on US QDII fund starting 2026-12-25 (Christmas!) -> MUST DEFER to 12-28!
+                sip_us = client.post(
+                    "/api/v1/funds/sips",
+                    headers=hdr_a,
+                    json={"fund_item_id": us_item["id"], "amount": 200, "frequency": "DAILY", "start_date": "2026-12-25"},
+                )
+                self.assertEqual(sip_us.status_code, 201)
+                sus_data = sip_us.json()["data"]
+                self.assertEqual(sus_data["total_runs"], 0)
+                self.assertEqual(sus_data["next_run_date"], "2026-12-28")
+                us_view = sus_data["dashboard"]["pools"][0]["items"][1]
+                self.assertEqual(us_view["current_value"], 2000.0)
+                self.assertEqual(us_view["market_holiday"], "美股休市（圣诞节）")
+
+                # Tenant isolation: User B cannot patch or delete User A's SIP plan
+                self.assertEqual(
+                    client.patch(f"/api/v1/funds/sips/{scn_data['id']}", headers=hdr_b, json={"amount": 999}).status_code,
+                    404,
+                )
+                self.assertEqual(
+                    client.delete(f"/api/v1/funds/sips/{scn_data['id']}", headers=hdr_b).status_code,
+                    404,
+                )
+
+                # Advance clock to Monday 2026-12-28 09:35 -> BOTH CN (+100) and US (+200) run ONCE (idempotent)!
+                clock_box["now"] = datetime(2026, 12, 28, 9, 35, tzinfo=SHANGHAI)
+                d1 = client.get("/api/v1/funds/dashboard", headers=hdr_a).json()["data"]
+                d2 = client.get("/api/v1/funds/dashboard", headers=hdr_a).json()["data"]
+                self.assertEqual(d1["pools"][0]["items"][0]["current_value"], 1200.0)  # 1000 + 100 + 100
+                self.assertEqual(d1["pools"][0]["items"][1]["current_value"], 2200.0)  # 2000 + 200
+                self.assertEqual(d2["pools"][0]["items"][0]["current_value"], 1200.0)  # idempotent!
+                self.assertEqual(d2["pools"][0]["items"][1]["current_value"], 2200.0)
+
+                # Pause CN SIP, fast-forward 2 weeks to 2027-01-12, then resume -> must NOT back-fill paused days!
+                p_off = client.patch(f"/api/v1/funds/sips/{scn_data['id']}", headers=hdr_a, json={"enabled": False})
+                self.assertEqual(p_off.status_code, 200)
+                clock_box["now"] = datetime(2027, 1, 12, 15, 10, tzinfo=SHANGHAI)
+                p_on = client.patch(f"/api/v1/funds/sips/{scn_data['id']}", headers=hdr_a, json={"enabled": True})
+                self.assertEqual(p_on.status_code, 200)
+                self.assertEqual(p_on.json()["data"]["total_runs"], 2)  # still 2, zero back-fill!
+                self.assertEqual(p_on.json()["data"]["next_run_date"], "2027-01-13")
+
+                # Deleting SIP plan removes the plan but preserves historical BUY transactions
+                del_res = client.delete(f"/api/v1/funds/sips/{scn_data['id']}", headers=hdr_a)
+                self.assertEqual(del_res.status_code, 200)
+                self.assertEqual(len(del_res.json()["data"]["dashboard"]["sip_plans"]), 1)
+                self.assertEqual(len(del_res.json()["data"]["dashboard"]["pools"][0]["items"][0]["transactions"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

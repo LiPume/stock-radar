@@ -1392,8 +1392,9 @@ label small {
 .fd-etfSubRow {
   display: flex;
   align-items: center;
-  gap: 5px;
-  margin-top: 2px;
+  flex-wrap: wrap;
+  gap: 3px 5px;
+  margin-top: 3px;
   min-width: 0;
 }
 .fd-etfSubRow > span:first-child {
@@ -1401,6 +1402,7 @@ label small {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  max-width: 100%;
 }
 .fd-kindTag {
   flex: 0 0 auto;
@@ -1429,6 +1431,11 @@ label small {
 .fd-kindTag.etf {
   background: #f1f5f9;
   color: #475569;
+}
+.fd-kindTag.sip {
+  background: #ecfdf5;
+  color: #047857;
+  border: 1px solid #a7f3d0;
 }
 .fd-lookupBox {
   display: grid;
@@ -1693,6 +1700,10 @@ label small {
 .fd-etfRow:hover {
   background: #f8fafc;
 }
+.fd-etfLeft {
+  min-width: 0;
+  overflow: hidden;
+}
 .fd-etfLeft strong {
   display: block;
   font-size: 13px;
@@ -1739,8 +1750,8 @@ label small {
 }
 .fd-drawerBtns {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 6px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 5px;
 }
 .fd-act {
   min-height: 32px;
@@ -1760,6 +1771,11 @@ label small {
   background: #fef2f2;
   border-color: #fca5a5;
   color: #dc2626;
+}
+.fd-act.sip {
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
 }
 .fd-miniLots {
   margin-top: 8px;
@@ -1882,12 +1898,27 @@ label small {
 }
 .fd-footerBtns {
   display: inline-flex;
-  gap: 12px;
+  align-items: center;
+  gap: 10px;
 }
 .fd-footerBtns button {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   font-size: 12px;
   font-weight: 650;
   color: #1d4ed8;
+  white-space: nowrap;
+}
+.fd-sipDot {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #d1fae5;
+  color: #047857;
 }
 
 /* Color-coded Discipline Drawer */
@@ -2247,4 +2278,129 @@ label small {
 }
 .fd-dangerBtn:disabled {
   opacity: 0.55;
+}
+.fd-sipEmpty {
+  text-align: center;
+  padding: 18px 8px 12px;
+  color: #64748b;
+  font-size: 13px;
+}
+.fd-sipEmpty p {
+  margin: 0 0 12px;
+}
+.fd-sipList {
+  display: grid;
+  gap: 10px;
+}
+.fd-sipCard {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 11px 12px;
+  display: grid;
+  gap: 6px;
+}
+.fd-sipCard.paused {
+  opacity: 0.72;
+  background: #f8fafc;
+}
+.fd-sipTop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fd-sipTitle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.fd-sipTitle strong {
+  font-size: 14px;
+  font-weight: 750;
+  color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fd-sipTitle span {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 650;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #475569;
+}
+.fd-sipMid {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.fd-sipMid b {
+  font-size: 15px;
+  font-weight: 800;
+  color: #0f172a;
+}
+.fd-sipStat {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+.fd-sipStat.on {
+  background: #d1fae5;
+  color: #047857;
+}
+.fd-sipStat.off {
+  background: #e2e8f0;
+  color: #64748b;
+}
+.fd-sipFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: #64748b;
+}
+.fd-weekChips {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 5px;
+  margin: -4px 0 12px;
+}
+.fd-weekChips button {
+  min-height: 34px;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #475569;
+  font-size: 12px;
+  font-weight: 650;
+}
+.fd-weekChips button.active {
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #ffffff;
+}
+.fd-monthBox {
+  margin-bottom: 4px;
+}
+.fd-startRow {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+.fd-startQuick {
+  display: inline-flex;
+  gap: 5px;
+  padding-bottom: 4px;
+}
+.chipBtn.activeChip {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
 }
