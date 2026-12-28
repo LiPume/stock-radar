@@ -1880,7 +1880,8 @@ onMounted(() => {
             <button class="linkBtn" @click="showFullNotice = !showFullNotice">
               {{ showFullNotice ? '收起备忘' : '查看全文' }}
             </button>
-            <a class="linkBtn" href="./quickstart/?from=app">上手指南 ↗</a>
+            <a class="linkBtn" href="./quickstart/?from=app">指南 ↗</a>
+            <a class="linkBtn" href="./backtest/?from=app">回测 ↗</a>
           </div>
           <div class="fd-footActGroup">
             <button v-if="activePool" class="secondary compactBtn" @click="disciplineOpen = false; openPoolModal(activePool); showRuleEditor = true">
@@ -2363,7 +2364,8 @@ onMounted(() => {
 
         <!-- 4. 隐私与数据自主权 + 应用版本 -->
         <div class="fd-privacyBar">
-          <a class="linkBtn" href="./quickstart/?from=app">快速上手指南 ↗</a>
+          <a class="linkBtn" href="./quickstart/?from=app">快速上手 ↗</a>
+          <a class="linkBtn" href="./backtest/?from=app">量化回测 ↗</a>
           <button type="button" class="linkBtn" @click="exportMyData">导出全部数据 (JSON)</button>
           <button v-if="data?.user && !data.user.is_owner" type="button" class="linkBtn dangerLink" @click="deleteMyAccount">
             注销并清空账号

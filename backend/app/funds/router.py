@@ -1,12 +1,16 @@
 """Multi-user authenticated & public auth FastAPI routers for the isolated fund module."""
 from __future__ import annotations
 
+from datetime import date
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .backtest import BacktestOptions, BacktestPoolSpec, run_portfolio_backtest
 from .db import RULE_PRESETS
+from .history import fetch_many_series
+from .quotes import lookup_assets
 from .service import FundAuthError
 
 
@@ -189,6 +193,39 @@ class FundSettingsInput(FundPayload):
         return value
 
 
+class BacktestPoolInput(FundPayload):
+    name: str = Field(default="", max_length=100)
+    code: str = Field(min_length=4, max_length=20)
+    asset_type: Literal["OFF_FUND", "ETF", "A_STOCK", "HK_STOCK"] = "OFF_FUND"
+    share_class: Literal["A", "C", "ETF", "OTHER"] = "C"
+    budget: float = Field(gt=0, le=10_000_000)
+    total_layers: int = Field(default=10, ge=2, le=50)
+    max_buy_layers: float = Field(default=8.0, gt=0, le=50)
+    safe_min_layers: float = Field(default=2.0, ge=0, le=50)
+    safe_max_layers: float = Field(default=3.0, ge=0, le=50)
+    daily_target_layers: float = Field(default=5.0, ge=0, le=50)
+    profit_take_ratio: float = Field(default=0.25, gt=0, le=5.0)
+    base_layers: float = Field(default=1.0, ge=0, le=50)
+    min_hold_days: int | None = Field(default=None, ge=0, le=365)
+    confirm_days: int | None = Field(default=None, ge=0, le=5)
+    market: Literal["CN", "HK", "US"] | None = None
+    rules: dict | None = None
+
+
+class BacktestRunInput(FundPayload):
+    start_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    end_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    initial_layers: float = Field(default=3.0, ge=0.0, le=50.0)
+    buy_sizing: Literal["min", "mid", "max"] = "mid"
+    mild_dip_buy: bool = False
+    rebound_recycle: bool = False
+    cash_yield_annual_pct: float = Field(default=0.0, ge=0.0, le=10.0)
+    include_fees: bool = True
+    preset: Literal["77", "grid", "conservative", "custom"] = "77"
+    shared_rules: dict | None = None
+    pools: list[BacktestPoolInput] = Field(min_length=1, max_length=8)
+
+
 def create_fund_router(require_fund_user, envelope) -> APIRouter:
     root = APIRouter(prefix="/api/v1/funds")
 
@@ -224,6 +261,82 @@ def create_fund_router(require_fund_user, envelope) -> APIRouter:
         except FundAuthError as ex:
             raise HTTPException(ex.status, str(ex)) from None
         return envelope(request, session_info)
+
+    # --- Public quantitative backtest lab routes (pure public market NAV, zero user PII) ---
+
+    @root.get("/backtest/lookup")
+    def backtest_lookup(request: Request, q: str = Query(min_length=1, max_length=60)):
+        try:
+            items = lookup_assets(q, limit=10)
+        except Exception as exc:
+            raise HTTPException(502, f"标的搜索失败：{exc}") from None
+        return envelope(request, {"items": items})
+
+    @root.get("/backtest/presets")
+    def backtest_presets(request: Request):
+        return envelope(request, {"presets": RULE_PRESETS})
+
+    @root.post("/backtest/run")
+    def backtest_run(request: Request, payload: BacktestRunInput):
+        try:
+            s_date = date.fromisoformat(payload.start_date)
+            e_date = date.fromisoformat(payload.end_date)
+        except ValueError:
+            raise HTTPException(422, "日期格式无效，应为 YYYY-MM-DD") from None
+        if e_date <= s_date:
+            raise HTTPException(422, "结束日期必须晚于开始日期")
+        if (e_date - s_date).days > 365 * 6:
+            raise HTTPException(422, "单次回测时间跨度最长支持 6 年")
+
+        preset_rules = None
+        if payload.preset != "custom" and payload.preset in RULE_PRESETS:
+            preset_rules = RULE_PRESETS[payload.preset]
+        base_rules = payload.shared_rules if payload.shared_rules is not None else preset_rules
+
+        specs: list[BacktestPoolSpec] = []
+        fetch_keys: list[tuple[str, str]] = []
+        for p in payload.pools:
+            c_clean = p.code.strip().upper()
+            specs.append(
+                BacktestPoolSpec(
+                    name=p.name.strip() or c_clean,
+                    code=c_clean,
+                    asset_type=p.asset_type,
+                    share_class=p.share_class,
+                    budget=p.budget,
+                    total_layers=p.total_layers,
+                    max_buy_layers=p.max_buy_layers,
+                    safe_min_layers=p.safe_min_layers,
+                    safe_max_layers=p.safe_max_layers,
+                    daily_target_layers=p.daily_target_layers,
+                    profit_take_ratio=p.profit_take_ratio,
+                    base_layers=p.base_layers,
+                    min_hold_days=p.min_hold_days,
+                    confirm_days=p.confirm_days,
+                    market=p.market or "",
+                    rules=p.rules if p.rules is not None else base_rules,
+                )
+            )
+            fetch_keys.append((c_clean, p.asset_type))
+
+        try:
+            series_map = fetch_many_series(fetch_keys, start_date=s_date, end_date=e_date)
+            opts = BacktestOptions(
+                start_date=s_date,
+                end_date=e_date,
+                initial_layers=payload.initial_layers,
+                buy_sizing=payload.buy_sizing,
+                mild_dip_buy=payload.mild_dip_buy,
+                rebound_recycle=payload.rebound_recycle,
+                cash_yield_annual_pct=payload.cash_yield_annual_pct,
+                include_fees=payload.include_fees,
+            )
+            result = run_portfolio_backtest(specs, series_map, opts)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(502, str(exc)) from None
+        return envelope(request, result)
 
     # --- Authenticated tenant-scoped routes ---
     authed = APIRouter(dependencies=[Depends(require_fund_user)])

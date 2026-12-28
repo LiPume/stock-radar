@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>持仓雷达 · 77 纪律量化回测实验室</title>
+    <meta
+      name="description"
+      content="基于真实历史官方净值与前复权日线，自由调整时间、基金标的与 77 交易纪律参数，对比满仓死拿与每周定投的收益与最大回撤。"
+    />
+    <link rel="icon" type="image/png" href="../icon-192.png" />
+    <link rel="stylesheet" href="./style.css?v=1" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbarInner">
+        <a class="brand" href="./">
+          <img src="../icon-192.png" alt="持仓雷达" />
+          <span>持仓雷达</span>
+          <span class="brandTag">回测实验室</span>
+        </a>
+        <div class="topRight">
+          <a class="topLink" href="../quickstart/">快速上手</a>
+          <button id="themeToggle" class="iconBtn" type="button" aria-label="切换深浅色模式">☾</button>
+          <a id="topExitBtn" class="btnPrimary" href="../#/fund">进入工作台 ↗</a>
+        </div>
+      </div>
+    </header>
+
+    <div class="layout">
+      <!-- Left: Interactive Configuration Console -->
+      <aside class="panel controlsPanel" aria-label="回测参数配置">
+        <!-- 1. Date Range -->
+        <div>
+          <div class="secTitle">
+            <h2>1. 回测时间区间</h2>
+            <span class="secHint">真实历史净值</span>
+          </div>
+          <div class="dateRow">
+            <label class="fieldLabel">开始日期<input id="startDate" type="date" value="2025-01-01" /></label>
+            <label class="fieldLabel">结束日期<input id="endDate" type="date" value="2026-12-28" /></label>
+          </div>
+          <div class="chipRow" id="datePresets">
+            <button type="button" class="chip active" data-range="2025-now">2025至今</button>
+            <button type="button" class="chip" data-range="2025">2025全年</button>
+            <button type="button" class="chip" data-range="2026">2026全年</button>
+            <button type="button" class="chip" data-range="1y">近1年</button>
+            <button type="button" class="chip" data-range="3y">近3年</button>
+          </div>
+        </div>
+
+        <!-- 2. Portfolio Pools -->
+        <div>
+          <div class="secTitle">
+            <h2>2. 基金 / ETF 方向池</h2>
+            <span class="secHint">总本金 <strong id="totalBudgetLabel" class="mono">¥8,000</strong></span>
+          </div>
+          <div class="searchRow">
+            <input id="assetQuery" type="text" placeholder="输 6 位代码或名称添加（如 518880 / 018344）" />
+            <button id="searchBtn" type="button" class="btnGhost">搜代码</button>
+          </div>
+          <div id="searchResults" class="searchResults" hidden></div>
+          <div id="poolList" class="poolList"></div>
+          <div style="margin-top: 8px; display: flex; justify-content: space-between; align-items: center">
+            <button id="resetDefaultBtn" type="button" class="btnGhost" style="font-size: 12px; min-height: 28px; padding: 3px 9px">
+              恢复 8,000 元三方向默认
+            </button>
+            <span class="secHint">最多 8 个方向</span>
+          </div>
+        </div>
+
+        <!-- 3. Strategy Preset & Initial Layers -->
+        <div>
+          <div class="secTitle">
+            <h2>3. 纪律方案与初始仓位</h2>
+          </div>
+          <div class="chipRow" id="strategyPresets" style="margin-bottom: 10px">
+            <button type="button" class="chip active" data-preset="77">77 标准纪律</button>
+            <button type="button" class="chip" data-preset="77_let_run">77 放飞版(只卖≥4%)</button>
+            <button type="button" class="chip" data-preset="77_sym2">对称±2%入场</button>
+            <button type="button" class="chip" data-preset="grid">均分网格(±2%)</button>
+            <button type="button" class="chip" data-preset="conservative">保守早止盈</button>
+          </div>
+
+          <div class="dateRow" style="margin-bottom: 10px">
+            <label class="fieldLabel">
+              期初建仓层数（共10层）
+              <select id="initialLayers">
+                <option value="0">0 层（纯等大跌建仓）</option>
+                <option value="2">2 层（安全底仓起步）</option>
+                <option value="3" selected>3 层（安全仓标准）</option>
+                <option value="5">5 层（日常仓起步）</option>
+              </select>
+            </label>
+            <label class="fieldLabel">
+              区间档位取向
+              <select id="buySizing">
+                <option value="min">保守（取下限如0.5层）</option>
+                <option value="mid" selected>标准（取中值如0.75层）</option>
+                <option value="max">积极（取上限如1层）</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="toggleGrid">
+            <label class="toggleItem">
+              <span>仅卖满 7 天免罚费份额（避 1.5% 罚费）</span>
+              <input id="optOnlyEligible" type="checkbox" checked />
+            </label>
+            <label class="toggleItem">
+              <span>≤ 2 层安全仓保护（涨多少都不卖）</span>
+              <input id="optSafeGuard" type="checkbox" checked />
+            </label>
+            <label class="toggleItem">
+              <span>开启 25% 保收益线一键清到底仓 1 层</span>
+              <input id="optProfitTake" type="checkbox" checked />
+            </label>
+            <label class="toggleItem">
+              <span>温和下跌（-1.5%~-3%）轻补 0.25 层</span>
+              <input id="optMildDip" type="checkbox" />
+            </label>
+            <label class="toggleItem">
+              <span>8 层反弹盈利后自动回收到 5 层（第6条）</span>
+              <input id="optRecycle" type="checkbox" />
+            </label>
+            <label class="toggleItem">
+              <span>闲置现金按 1.5% 余额宝计息</span>
+              <input id="optCashYield" type="checkbox" />
+            </label>
+          </div>
+
+          <details class="advDetails" style="margin-top: 10px">
+            <summary>自定义买卖涨跌幅阶梯与参数</summary>
+            <div class="tierEditor">
+              <div class="dateRow">
+                <label class="fieldLabel">保收益比例(%)<input id="optTakePct" type="number" min="5" max="200" step="1" value="25" /></label>
+                <label class="fieldLabel">加仓上限(层)<input id="optMaxLayers" type="number" min="2" max="10" step="0.5" value="8" /></label>
+              </div>
+              <div class="secHint">大跌补仓档位（跌幅% ≥ → 补仓层数）</div>
+              <div id="buyTierRows"></div>
+              <div class="secHint" style="margin-top: 4px">大涨止盈档位（涨幅% ≥ → 卖出比例/层数）</div>
+              <div id="sellTierRows"></div>
+            </div>
+          </details>
+        </div>
+
+        <div class="runBar">
+          <div id="errBox" class="errBox" hidden></div>
+          <button id="runBtn" type="button" class="btnPrimary runBtn">▶ 运行真实历史回测</button>
+        </div>
+      </aside>
+
+      <!-- Right: Quantitative Visual Analytics Stage -->
+      <main class="stage">
+        <div id="loadingBanner" class="panel loadingBanner">正在向香港行情节点拉取真实历史净值并执行逐日 FIFO 回测…</div>
+
+        <div id="resultsWrap" class="resultsWrap" hidden>
+          <!-- KPI Row -->
+          <section class="kpiGrid" aria-label="核心回测指标">
+            <div class="kpiCard">
+              <div class="kpiLabel">铁律纪律总收益（<span id="kpiSpan"></span>）</div>
+              <div id="kpiProfit" class="kpiValue">--</div>
+              <div id="kpiRetSub" class="kpiSub">--</div>
+            </div>
+            <div class="kpiCard">
+              <div class="kpiLabel">最大回撤 vs 满仓死拿</div>
+              <div id="kpiDd" class="kpiValue">--</div>
+              <div id="kpiDdSub" class="kpiSub">--</div>
+            </div>
+            <div class="kpiCard">
+              <div class="kpiLabel">平均仓位利用率 / 占资回报</div>
+              <div id="kpiUtil" class="kpiValue">--</div>
+              <div id="kpiUtilSub" class="kpiSub">--</div>
+            </div>
+            <div class="kpiCard">
+              <div class="kpiLabel">交易次数与风控拦截</div>
+              <div id="kpiTrades" class="kpiValue">--</div>
+              <div id="kpiTradesSub" class="kpiSub">--</div>
+            </div>
+          </section>
+
+          <!-- Main Equity Curve Chart -->
+          <section class="panel" aria-label="净值对比曲线">
+            <div class="chartHead">
+              <div>
+                <h2 id="chartTitle">总资产净值曲线对比（点击下方方向卡片可切换单方向）</h2>
+                <div class="secHint" id="chartSub">鼠标悬浮或手指滑动查看每日精确净值、仓位与买卖打点</div>
+              </div>
+              <div class="legendRow" id="chartLegend">
+                <span class="legendItem" data-series="equity"><i class="legendSwatch" style="background: #1d5bbf"></i>铁律纪律</span>
+                <span class="legendItem" data-series="bh_full"><i class="legendSwatch" style="background: #d97706"></i>满仓死拿</span>
+                <span class="legendItem" data-series="dca"><i class="legendSwatch" style="background: #7c3aed"></i>每周定投</span>
+                <span class="legendItem" data-series="bh_same"><i class="legendSwatch" style="background: #94a3b8"></i>同初始仓不动</span>
+              </div>
+            </div>
+            <div class="chartBox" id="equityBox">
+              <canvas id="equityCanvas"></canvas>
+              <div id="chartTooltip" class="chartTooltip"></div>
+            </div>
+            <div class="secHint" style="margin-top: 6px; display: flex; justify-content: space-between">
+              <span id="utilTitle">仓位利用率走势（持仓市值 ÷ 总预算 %）</span>
+              <span>🟢 绿点=补仓 · 🔴 红点=止盈 · 🟡 金点=25%清底仓</span>
+            </div>
+            <div class="utilBox" id="utilBox">
+              <canvas id="utilCanvas"></canvas>
+            </div>
+          </section>
+
+          <!-- Benchmark Comparison Table -->
+          <section class="panel" aria-label="策略与基准横向对比">
+            <div class="secTitle">
+              <h2>横向对比：铁律纪律 vs 死拿 vs 定投</h2>
+              <span class="secHint">相同本金、相同时间、相同官方净值</span>
+            </div>
+            <div class="tableWrap">
+              <table class="dataTbl">
+                <thead>
+                  <tr>
+                    <th>策略 / 基准</th>
+                    <th>期末总资产</th>
+                    <th>累计盈亏</th>
+                    <th>总收益率</th>
+                    <th>年化收益</th>
+                    <th>最大回撤</th>
+                    <th>夏普比率</th>
+                  </tr>
+                </thead>
+                <tbody id="benchBody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <!-- Per-Pool Breakdown -->
+          <section class="panel" aria-label="分方向表现拆解">
+            <div class="secTitle">
+              <h2>分方向拆解（点击卡片切换上方图表视图）</h2>
+              <button id="showPortfolioBtn" type="button" class="btnGhost" style="font-size: 12px; min-height: 28px; padding: 3px 10px">
+                看组合总览
+              </button>
+            </div>
+            <div id="poolResultGrid" class="poolResultGrid"></div>
+          </section>
+
+          <!-- Quantitative Insights -->
+          <section class="panel" aria-label="数据诊断与客观结论">
+            <div class="secTitle">
+              <h2>客观数据诊断</h2>
+              <span class="secHint">基于本次真实回测指标自动生成</span>
+            </div>
+            <ul id="insightList" class="insightList"></ul>
+            <div class="disclaimer">
+              ⚠️ <strong>回测口径与免责声明：</strong>历史净值取自公开官方复权净值/前复权日线，按收盘前（15:00）下单以当日净值成交、严格执行 FIFO 先进先出与 7 天/30 天免赎回费锁定期口径。历史回测不代表未来收益，本工具纯属个人量化记账与纪律实验，不构成任何投资建议，理财有风险，入市需谨慎。
+            </div>
+          </section>
+
+          <!-- Trade Log -->
+          <section class="panel" aria-label="逐笔交易明细">
+            <div class="secTitle">
+              <h2>逐笔交易明细（<span id="tradeCountLabel" class="mono">0</span> 笔）</h2>
+              <div class="tradeFilters">
+                <select id="filterPool"><option value="">全部方向</option></select>
+                <select id="filterSide">
+                  <option value="">全部操作</option>
+                  <option value="BUY">仅看买入/补仓</option>
+                  <option value="SELL">仅看卖出/止盈</option>
+                </select>
+              </div>
+            </div>
+            <div class="tableWrap" style="max-height: 360px; overflow-y: auto">
+              <table class="dataTbl">
+                <thead>
+                  <tr>
+                    <th>日期</th>
+                    <th>方向</th>
+                    <th>动作</th>
+                    <th>当日涨跌</th>
+                    <th>金额(¥)</th>
+                    <th>仓位变化</th>
+                    <th>说明</th>
+                  </tr>
+                </thead>
+                <tbody id="tradeBody"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <script src="./app.js?v=1"></script>
+  </body>
+</html>
