@@ -206,7 +206,7 @@ class BacktestPoolInput(FundPayload):
     daily_target_layers: float = Field(default=5.0, ge=0, le=50)
     profit_take_ratio: float = Field(default=0.25, gt=0, le=5.0)
     base_layers: float = Field(default=1.0, ge=0, le=50)
-    min_hold_days: int | None = Field(default=None, ge=0, le=365)
+    min_hold_days: int | None = Field(default=None, ge=0, le=730)
     confirm_days: int | None = Field(default=None, ge=0, le=5)
     market: Literal["CN", "HK", "US"] | None = None
     rules: dict | None = None
@@ -221,6 +221,7 @@ class BacktestRunInput(FundPayload):
     rebound_recycle: bool = False
     cash_yield_annual_pct: float = Field(default=0.0, ge=0.0, le=10.0)
     include_fees: bool = True
+    trailing_stop_pct: float = Field(default=0.0, ge=0.0, le=40.0)
     preset: Literal["77", "grid", "conservative", "custom"] = "77"
     shared_rules: dict | None = None
     pools: list[BacktestPoolInput] = Field(min_length=1, max_length=8)
@@ -330,6 +331,7 @@ def create_fund_router(require_fund_user, envelope) -> APIRouter:
                 rebound_recycle=payload.rebound_recycle,
                 cash_yield_annual_pct=payload.cash_yield_annual_pct,
                 include_fees=payload.include_fees,
+                trailing_stop_pct=payload.trailing_stop_pct,
             )
             result = run_portfolio_backtest(specs, series_map, opts)
         except ValueError as exc:

@@ -10,6 +10,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from html import unescape
 from http.client import HTTPException
 import json
 import os
@@ -30,6 +31,7 @@ from .quotes import (
 _CACHE_LOCK = threading.Lock()
 _MEM_CACHE: dict[str, tuple[float, dict]] = {}
 _CACHE_TTL_SECONDS = 6 * 3600  # 6h cache for public historical series
+_CACHE_SCHEMA_VERSION = 2  # v2: exact NAV ratio + official Eastmoney redemption fee schedule
 
 _NAME_RE = re.compile(r'var\s+fS_name\s*=\s*"([^"]+)"')
 _TREND_RE = re.compile(r"var\s+Data_netWorthTrend\s*=\s*(\[.*?\]);", re.S)
@@ -88,27 +90,82 @@ def _ts_ms_to_shanghai_date(ms: int | float) -> date:
     return dt.date()
 
 
-def _build_adj_bars_from_raw(raw_rows: list[tuple[date, float, float | None]]) -> list[NavBar]:
-    """Build chronologically sorted dividend-adjusted NavBars from (day, unit_nav, official_pct)."""
-    by_day: dict[date, tuple[float, float | None]] = {}
-    for d, nav, pct in raw_rows:
+def _parse_fee_schedule_text(text: str) -> tuple[list[list[float]], int, str]:
+    """Parse Eastmoney redemption fee text into ([[upper_days, rate], ...], free_days, concise_label)."""
+    rates = [float(x) / 100.0 for x in re.findall(r"([\d.]+)%", text)]
+    cutoffs = [int(x) for x in re.findall(r"大于等于(\d+)天", text) if int(x) > 1]
+    if not rates or len(rates) != len(cutoffs) + 1 or rates[-1] > 1e-9 or sorted(cutoffs) != cutoffs:
+        return [], 0, ""
+    tiers = [[int(d), round(r, 6)] for d, r in zip(cutoffs, rates[:-1])]
+    free_days = int(cutoffs[-1])
+    if len(tiers) == 1 and free_days == 7:
+        label = "满7天0费"
+    elif len(tiers) >= 2 and tiers[0][0] == 7 and free_days == 30:
+        mid_pct = tiers[1][1] * 100.0
+        label = f"满30天0费(7-29天{mid_pct:g}%)"
+    else:
+        label = f"满{free_days}天0费"
+    return tiers, free_days, label
+
+
+def _fetch_off_fund_fee_schedule(code: str, name: str = "") -> tuple[list[list[float]], int, str]:
+    """Fetch official per-fund redemption fee schedule from Eastmoney jjfl page with safe fallback."""
+    try:
+        url = f"https://fundf10.eastmoney.com/jjfl_{code}.html"
+        raw = _http_get_text(url, headers={"Referer": f"https://fundf10.eastmoney.com/jjfl_{code}.html"}, timeout=6.0, retries=1)
+        page = " ".join(unescape(re.sub("<[^>]+>", " ", raw)).split())
+        if "适用期限 赎回费率" in page:
+            seg = page.split("适用期限 赎回费率")[-1].split("友情提示")[0].split("注：")[0].strip()
+            tiers, free_days, label = _parse_fee_schedule_text(seg)
+            if tiers and free_days > 0:
+                return tiers, free_days, label
+    except Exception:
+        pass
+    # Safe fallback by share class suffix if jjfl page unreachable or unparseable
+    if name.strip().upper().endswith("A"):
+        return [[7, 0.015], [30, 0.005]], 30, "默认满30天0费"
+    return [[7, 0.015]], 7, "默认满7天0费"
+
+
+def _build_adj_bars_from_raw(
+    raw_rows: list[tuple[date, float, float | None]] | list[tuple[date, float, float | None, str | None]],
+) -> list[NavBar]:
+    """Build chronologically sorted dividend-adjusted NavBars.
+
+    Uses exact unit_nav ratio on normal trading days (preventing QDII post-holiday & ramp-up
+    jumps from being dropped when Eastmoney reports equityReturn=0), and switches to official
+    `equityReturn` on dividend/split days or large corporate-action gaps.
+    """
+    by_day: dict[date, tuple[float, float | None, str]] = {}
+    for row in raw_rows:
+        d, nav, pct = row[0], row[1], row[2]
+        ev = str(row[3] or "").strip() if len(row) >= 4 else ""
         if nav > 0:
-            by_day[d] = (nav, pct)
+            by_day[d] = (nav, pct, ev)
     ordered = sorted(by_day.items(), key=lambda kv: kv[0])
     if not ordered:
         return []
     bars: list[NavBar] = []
     adj = ordered[0][1][0]
     prev_nav = ordered[0][1][0]
-    for idx, (d, (nav, pct_opt)) in enumerate(ordered):
+    for idx, (d, (nav, pct_opt, ev)) in enumerate(ordered):
         if idx == 0:
             pct = float(pct_opt) if pct_opt is not None else 0.0
             adj = nav
         else:
-            if pct_opt is not None and -35.0 < pct_opt < 35.0:
+            raw_pct = ((nav - prev_nav) / prev_nav * 100.0) if prev_nav > 0 else 0.0
+            has_corp_event = bool(ev) and ("分红" in ev or "拆分" in ev or "折算" in ev)
+            # Also detect unlabelled dividend/split in 3-tuple inputs when unit_nav jumps >3% away from non-zero official pct
+            unlabelled_corp = (
+                len(raw_rows[0]) < 4
+                and pct_opt is not None
+                and abs(pct_opt) > 1e-6
+                and abs(raw_pct - pct_opt) > 3.0
+            )
+            if (has_corp_event or unlabelled_corp) and pct_opt is not None and -35.0 < pct_opt < 35.0:
                 pct = float(pct_opt)
             else:
-                pct = ((nav - prev_nav) / prev_nav * 100.0) if prev_nav > 0 else 0.0
+                pct = raw_pct
             adj = adj * (1.0 + pct / 100.0)
         bars.append(NavBar(day=d, unit_nav=round(nav, 6), adj_nav=round(adj, 6), pct_chg=round(pct, 4)))
         prev_nav = nav
@@ -124,14 +181,15 @@ def _fetch_off_fund_pingzhong(code: str) -> tuple[str, list[NavBar]]:
     if not m_trend:
         raise RuntimeError(f"pingzhongdata 未返回基金 {code} 净值曲线")
     pts = json.loads(m_trend.group(1))
-    raw: list[tuple[date, float, float | None]] = []
+    raw: list[tuple[date, float, float | None, str | None]] = []
     for pt in pts:
         try:
             d = _ts_ms_to_shanghai_date(pt["x"])
             y = float(pt["y"])
             eq = pt.get("equityReturn")
             pct = float(eq) if eq not in (None, "") else None
-            raw.append((d, y, pct))
+            ev = str(pt.get("unitMoney") or "").strip()
+            raw.append((d, y, pct, ev))
         except (KeyError, TypeError, ValueError):
             continue
     return name, _build_adj_bars_from_raw(raw)
@@ -253,14 +311,19 @@ def fetch_historical_series(
             mem = _MEM_CACHE.get(cache_key)
             if mem and (now_ts - mem[0]) < _CACHE_TTL_SECONDS:
                 cached = mem[1]
-                # Ensure cached window covers requested start_date (for kline)
-                if atype == "OFF_FUND" or not cached["bars"] or cached["bars"][0].day <= start_date + timedelta(days=10):
+                if cached.get("schema_version") == _CACHE_SCHEMA_VERSION and (
+                    atype == "OFF_FUND" or not cached["bars"] or cached["bars"][0].day <= start_date + timedelta(days=10)
+                ):
                     return cached
         if cache_file is not None and cache_file.exists():
             try:
                 disk = json.loads(cache_file.read_text(encoding="utf-8"))
                 fetched_at = float(disk.get("fetched_at") or 0.0)
-                if (now_ts - fetched_at) < _CACHE_TTL_SECONDS and disk.get("bars"):
+                if (
+                    (now_ts - fetched_at) < _CACHE_TTL_SECONDS
+                    and disk.get("schema_version") == _CACHE_SCHEMA_VERSION
+                    and disk.get("bars")
+                ):
                     parsed = _deserialize(disk)
                     if atype == "OFF_FUND" or parsed["bars"][0].day <= start_date + timedelta(days=10):
                         with _CACHE_LOCK:
@@ -270,6 +333,9 @@ def fetch_historical_series(
                 pass
 
     source = ""
+    fee_tiers: list[list[float]] = []
+    free_hold_days = 0
+    fee_label = "场内无锁定期"
     if atype == "OFF_FUND":
         try:
             name, bars = _fetch_off_fund_pingzhong(norm_code)
@@ -278,6 +344,7 @@ def fetch_historical_series(
             # Fallback to paginated lsjz covering extra buffer before start_date
             name, bars = _fetch_off_fund_lsjz(norm_code, min(start_date - timedelta(days=20), date(2020, 1, 1)), end_date)
             source = "eastmoney-lsjz"
+        fee_tiers, free_hold_days, fee_label = _fetch_off_fund_fee_schedule(norm_code, name)
     else:
         # Always pull broad window (at least from 2020-01-01) so cache serves arbitrary date adjustments
         broad_start = min(start_date - timedelta(days=20), date(2020, 1, 1))
@@ -293,11 +360,15 @@ def fetch_historical_series(
         proxy_etf_code=norm_code if atype != "OFF_FUND" else "",
     )
     serializable = {
+        "schema_version": _CACHE_SCHEMA_VERSION,
         "code": norm_code,
         "asset_type": atype,
         "name": name,
         "market": market,
         "confirm_days": confirm_days,
+        "fee_tiers": fee_tiers,
+        "free_hold_days": free_hold_days,
+        "fee_label": fee_label,
         "source": source,
         "fetched_at": now_ts,
         "bars": [{"d": b.day.isoformat(), "u": b.unit_nav, "a": b.adj_nav, "p": b.pct_chg} for b in bars],

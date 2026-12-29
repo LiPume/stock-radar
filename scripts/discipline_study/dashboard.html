@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>77 纪律 · 逐笔回测与风险对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#112944;background:#eef3f8;font:15px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main,nav{max-width:1136px;margin:auto;padding:0 24px}header{background:#102841;color:white}
+nav,.row,.filters,.kpis,.legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap}nav,.row{justify-content:space-between}
+nav{padding-block:20px;font-size:13px;color:#c4dbea}nav strong{font-size:17px;letter-spacing:1px;color:white}nav a{color:inherit;text-decoration:none;margin-left:16px}
+h1{letter-spacing:-1px;line-height:1.23;font-size:clamp(28px,3.5vw,45px);margin:34px 0 10px}
+h2{margin:0;font-size:22px;line-height:1.4;letter-spacing:-.4px}h3{font-size:17px;margin:20px 0 8px}p{margin:8px 0;color:#455d74}
+section{background:white;border:1px solid #dae4ef;border-radius:15px;padding:26px 30px;margin:22px 0;box-shadow:0 5px 15px #375a7f05}
+.kpis{align-items:stretch;gap:0;margin:20px 0}.kpis>div{flex:1;padding:0 18px;border-left:1px solid #dae4ed;min-width:136px}.kpis>div:first-child{padding-left:0;border:none}
+.kpis strong{font-size:27px;display:block;letter-spacing:-.6px;line-height:1.4}.kpis small,small,.legend,.note{color:#526b81;font-size:13px}
+.pos{color:#b2392f}.neg{color:#097768}.ink{color:#1256a9}.risk{color:#874b05}
+select,input,button{font:inherit;font-size:14px;padding:8px 11px;border:1px solid #bed0de;background:white;color:#183750;border-radius:7px;max-width:100%}select,button{cursor:pointer}button:hover,select:hover{background:#eff6fc}button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #df8616}
+button[aria-pressed=true]{background:#143f6a;color:white;border-color:#143f6a}
+label{color:#405d77;font-size:13px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.legend{gap:15px;margin-top:6px}.mark{display:inline-block;width:15px;height:4px;vertical-align:middle;margin-right:6px;border-radius:2px}
+.plot{position:relative;margin:8px 0}.plot svg{display:block;width:100%;height:auto;touch-action:pan-y}
+.plot output{display:block;min-height:30px;background:#f2f7fc;padding:5px 10px;font-size:13px;border-radius:6px}
+.filters{margin:16px 0;gap:10px}
+.table{overflow:auto;border:1px solid #e1e9f1;border-radius:9px;max-height:540px}table{border-collapse:separate;border-spacing:0;width:100%;font-size:14px;white-space:nowrap;text-align:right}
+th,td{padding:10px 12px;border-bottom:1px solid #e6edf3}th{position:sticky;top:0;z-index:2;background:#f1f6fa;font-weight:500;font-size:13px;color:#435e78}
+td:first-child,th:first-child{text-align:left}tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:#f3f9fd}
+.sel{background:#eaf3ff}td b{font-size:13px;font-weight:500;color:#61778a;margin-right:10px;font-family:ui-monospace,monospace}
+.note{line-height:1.7;margin:10px 0 0}.callout{padding:12px 16px;border-left:4px solid #2779c8;background:#edf6ff;color:#214975;margin:18px 0 0}
+footer{font-size:13px;color:#4b657b;padding:5px 0 42px}.empty{padding:18px;background:#f2f6fa;border-radius:8px;color:#526b81}
+@media(max-width:680px){main,nav{padding:0 12px}nav{padding-block:14px}nav a{margin:0 14px 0 0}section{padding:17px 14px;margin:15px 0}h1{margin-top:24px}h2{font-size:19px}
+.kpis{row-gap:14px}.kpis>div,.kpis>div:first-child{flex:0 0 50%;padding:0 8px}.kpis>div:nth-child(odd){border-left:none;padding-left:0}.kpis strong{font-size:23px}
+th,td{padding:8px}td:first-child{white-space:normal;min-width:128px;max-width:180px}.filters{gap:7px}select,input,button{font-size:14px}label{max-width:100%}}
+@media print{body{background:white}section{break-inside:avoid;box-shadow:none}.table{max-height:none;overflow:visible}th,td{font-size:10px;padding:4px}nav a{display:none}}
+</style></head>
+<body>
+<header><nav><strong>持仓雷达　/　77 纪律研究</strong><span><a href="#roll">换起点</a><a href="#acct">看组合</a><a href="#list">查标的</a><a href="#history">数止盈</a></span></nav></header>
+<main>
+<h1>把卖出门槛从 2% 提到 4%，值得吗？</h1>
+<p>49 只基金与 26 只 A 股 · 数据截至 2026 年 12 月 25 日 · 离线回测，不含真实账户信息</p>
+<section id="roll">
+<div class="row"><h2>每月重新起步，持有两年</h2><label>对照原版三层 2% <select id="alt"><option value="B">三层 4%</option><option value="S25">三层 2.5%</option><option value="M">三层 3%</option><option value="S35">三层 3.5%</option><option value="C">五层 2%</option><option value="D">五层 4%</option></select></label></div>
+<div class="kpis" id="rolls"></div>
+<div class="legend"><span><i class="mark" style="background:#1966bb"></i>收益差，向上表示多赚</span><span><i class="mark" style="background:#c87b1f"></i>回撤幅度差，向上表示多跌</span><span>单位为百分点</span></div>
+<div id="bars" class="plot"></div>
+<p class="note">横轴是建仓月份。每个点取当月所有合格基金的配对差中位数。49 个窗口彼此重叠，不能当作 49 次独立验证。图上方汇总所有基金与窗口的配对结果，日终净值只作理想化参考。</p>
+</section>
+<section id="acct">
+<div class="row"><h2>8,000 元三基组合 · 2025 至 2026</h2><select id="clock" aria-label="信号来源"><option>14:00</option><option value="净值">日终净值参照</option></select></div>
+<p>机器人 4,000 元，恒生科技与软件服务各 2,000 元。盘中以相关 ETF 相对昨收涨跌的 95% 作估算，用当天基金净值结算。没有养基宝历史快照。</p>
+<div class="filters" id="choice"></div>
+<div class="legend"><span><i class="mark" style="background:#1966bb"></i>三层 2%</span><span id="chosen"></span><span>虚线标出所选方案的减至一层日期</span></div>
+<div class="plot" id="line"></div><div id="compare"></div><div id="acctevents"></div>
+<p class="note">“五层 4% ＋利息”单独假设可用闲钱年化 1.5%。原版及其余对照均按闲钱零收益计算。最大回撤按峰值至此后谷底的跌幅列正数。</p>
+</section>
+<section id="list">
+<h2>逐只对照 · 同样给每个方向 8,000 元</h2>
+<p>只变更一个参数时，先对照 A 和 B，或 C 和 D。选定方案后，可在表下查看该方案的每笔 25% 止盈。</p>
+<div class="filters"><label>范围<select id="scope"><option value="基金">基金 · 日终净值</option><option value="14:00">基金 · 14:00 代理</option><option value="股票">A 股 · 按比例模拟</option></select></label>
+<label>时间<select id="period"></select></label><label>方案<select id="scheme"></select></label>
+<input id="search" placeholder="名称、主题或代码" aria-label="查找标的"><label>排序<select id="sort"><option>代码</option><option>收益从高到低</option><option>回撤从小到大</option><option>完成次数从多到少</option></select></label></div>
+<div id="stats" class="kpis"></div><div id="matrix"></div>
+<p class="note" id="warn"></p>
+<h3>该筛选下的止盈交易</h3><div id="events"></div>
+<p class="note">目标为留下该方向预算的 10%，不按在手本金涨幅计算。卖足指按信号时估算的份额执行完毕，实际剩余市值会波动。部分成交会单列，未卖足不重置周期。</p>
+</section>
+<section id="history">
+<div class="row"><h2>49 只基金各自连续运行，跨年不重置</h2><select id="hs" aria-label="连续持有方案"></select></div>
+<p>从 2021 年初或该份额首条净值满 45 个自然日后起算，取较晚者。各自期限不同，适合核对次数。每只独立模拟，不能把所有次数理解成同一个账户的交易次数。</p>
+<div class="kpis" id="tot"></div><div id="all"></div></section>
+<footer>价格来自天天基金、腾讯行情及新浪财经。费率按采集时表格回套，限额和历史费率可能变化。ETF 估算不等同于基金结算净值。所有结果均为历史模拟，无法保证未来收益。完整方法与局限见仓库内《量化回测报告》。</footer>
+</main>
+<script>
+const db=/*DATA*/null;
+const $=id=>document.getElementById(id),fmt=(v,n=2)=>Number(v).toFixed(n),signed=v=>(v>0?'+':'')+fmt(v),
+ money=v=>'¥'+Number(v).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2}),
+ pc=v=>'<span class="'+(v>0?'pos':v<0?'neg':'')+'">'+signed(v)+'%</span>',
+ sum=a=>a.reduce((p,c)=>p+c,0),med=a=>{if(!a.length)return 0;let s=[...a].sort((a,b)=>a-b);return (s[Math.floor((s.length-1)/2)]+s[Math.floor(s.length/2)])/2},
+ esc=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'),
+ name=r=>'<b>'+esc(r.code)+'</b>'+esc(r.name);
+const labels={A:'A · 三层 2%',B:'B · 三层 4%',C:'C · 五层 2%',D:'D · 五层 4%',M:'三层 3%',SYM:'跌 2% 补半层',H3:'三层不动',H5:'五层不动',FULL:'满仓持有',WEEK:'每周定投',Dcash:'五层 4% ＋利息',Doff:'五层 4% 关止盈'};
+function table(id,head,body){
+ $(id).innerHTML=body.length?'<div class="table"><table><thead><tr>'+head.map(x=>'<th>'+x+'</th>').join('')+'</tr></thead><tbody>'+body.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>':'<div class="empty">当前条件下没有记录。</div>';
+}
+function kpis(id,items){$(id).innerHTML=items.map(([a,b,c])=>'<div><small>'+a+'</small><strong class="'+(c||'')+'">'+b+'</strong></div>').join('')}
+function eventTable(id,ev){table(id,['方向','日期','周期估算利润','卖出金额','赎回费','剩余金额','占预算','状态'],ev.map(r=>[name(r),r.day,money(r.cycle),money(r.sold),money(r.fee),money(r.after),fmt(r.weight)+'%',r.complete?'卖足':'仅部分']))}
+function options(id,items){$(id).innerHTML=items.map(k=>'<option value="'+k+'">'+(labels[k]||k)+'</option>').join('')}
+function chart(id,days,first,second,marks=[]){
+ let host=$(id),w=Math.max(290,host.clientWidth),h=w>620?260:208,L=46,R=w-9,T=18,H=h-30,N=days.length;
+ let all=[...first,...second,0],step=Math.max(1,Math.ceil((Math.max(...all)-Math.min(...all))/5));
+ let lo=Math.floor(Math.min(...all)/step)*step,hi=Math.ceil(Math.max(...all)/step)*step;
+ const x=i=>L+(R-L)*i/(N-1),y=v=>T+(H-T)*(hi-v)/(hi-lo||1),
+ line=(x1,y1,x2,y2,c,d='')=>'<line x1="'+x1+'" x2="'+x2+'" y1="'+y1+'" y2="'+y2+'" stroke="'+c+'" '+d+'/>',
+ txt=(a,b,s,align)=>'<text font-size="11" fill="#51697e" x="'+a+'" y="'+b+'" text-anchor="'+align+'">'+s+'</text>';
+ let svg='';
+ for(let z=lo;z<=hi;z+=step)svg+=line(L,y(z),R,y(z),z?'#e4ebf2':'#8096ac')+txt(L-8,y(z)+4,z+(id==='line'?'%':''),'end');
+ let ticks=w<530?3:6;
+ for(let j=0;j<=ticks;j++){let i=Math.round((N-1)*j/ticks);svg+=txt(x(i),h-7,days[i].slice(0,7),j===0?'start':j===ticks?'end':'middle')}
+ for(let d of new Set(marks)){let i=days.indexOf(d);if(i>=0)svg+=line(x(i),T,x(i),H,'#9664a3','stroke-width="1.6" stroke-dasharray="4 3"')}
+ for(let [s,c] of [[second,'#c87b1f'],[first,'#1966bb']]){
+  svg+='<polyline points="'+s.map((v,i)=>fmt(x(i),1)+','+fmt(y(v),1)).join(' ')+'" stroke="'+c+'" fill="none" stroke-width="2.2" stroke-linejoin="round"/>';
+ }
+ host.innerHTML='<svg role="img" aria-label="'+(id==='line'?'组合累计收益曲线':'不同起点下的收益差和回撤差')+'" viewBox="0 0 '+w+' '+h+'">'+svg+'<line id="'+id+'cursor" stroke="#34495e" y1="'+T+'" y2="'+H+'" opacity=".5"/></svg><input style="width:100%;padding:0;height:15px" type="range" min="0" max="'+(N-1)+'" value="'+(N-1)+'" aria-label="按日期查看数值"><output></output>';
+ function show(i){let cur=$(id+'cursor');cur.setAttribute('x1',x(i));cur.setAttribute('x2',x(i));host.querySelector('input').value=i;
+ host.querySelector('output').textContent=days[i]+(id==='line'?'　A '+signed(first[i])+'%　'+labels[chosen]+' '+signed(second[i])+'%':' 起　收益差 '+signed(first[i])+'　回撤差 '+signed(second[i]));}
+ host.querySelector('svg').onpointermove=e=>{const a=e.currentTarget.getBoundingClientRect();show(Math.max(0,Math.min(N-1,Math.round(((e.clientX-a.left)/a.width*w-L)/(R-L)*(N-1)))))};
+ host.querySelector('input').oninput=e=>show(+e.target.value);show(N-1)
+}
+function roll(){let r=db.ribbons[$('alt').value]; kpis('rolls',[['收益更高的配对',fmt(100*r.win/r.n,1)+'%','ink'],['收益差中位数',signed(r.mid),'ink'],['回撤差中位数',signed(r.cost),'risk'],['收益差为正的起点',r.starts+' / 49']]);chart('bars',r.dates,r.ret,r.risk)}
+let chosen='D';
+function account(){
+ let mode=$('clock').value,q=db.paths[mode],tr=db.events.filter(r=>r.period==='2025-2026'&&r.mode===mode&&r.category==='三基'&&r.strategy===chosen);
+ $('choice').innerHTML=['B','C','D','Doff','Dcash','FULL','WEEK'].map(k=>'<button data-s="'+k+'" aria-pressed="'+(k===chosen)+'">'+labels[k]+'</button>').join('');
+ $('choice').querySelectorAll('button').forEach(b=>b.onclick=()=>{chosen=b.dataset.s;account()});
+ $('chosen').innerHTML='<i class="mark" style="background:#c87b1f"></i>'+labels[chosen];
+ chart('line',q.days,q.A.map(z=>z/80-100),q[chosen].map(z=>z/80-100),tr.map(r=>r.day));
+ table('compare',['方案','盈亏','区间收益','最大回撤','卖出笔数','完成止盈'],db.account.filter(r=>r.mode===mode&&['A',chosen].includes(r.strategy)).map(r=>[labels[r.strategy],money(r.pnl),pc(r.ret),fmt(r.dd)+'%',r.sells,r.complete]));
+ $('acctevents').innerHTML=tr.length?'<h3>所选方案的 25% 止盈记录</h3><div id="aevt"></div>':'<p class="note">所选方案没有 25% 止盈交易。</p>';if(tr.length)eventTable('aevt',tr);
+}
+function setperiod(){let old=$('period').value,scope=$('scope').value,items=db.featured.filter(p=>db.rows.some(r=>r[0]===p&&(scope==='14:00'?r[1]===scope:r[1]==='净值'&&r[2]===scope)));options('period',items);$('period').value=items.includes(old)?old:scope==='14:00'?'2025-2026':'2021-2026';matrix()}
+function matrix(){
+ let scope=$('scope').value,period=$('period').value,scheme=$('scheme').value,term=$('search').value.trim().toLowerCase(),sort=$('sort').selectedIndex;
+ let rows=db.rows.filter(r=>r[0]===period&&(scope==='14:00'?r[1]===scope:r[2]===scope&&r[1]==='净值')&&(r[3]+r[4]+r[5]).toLowerCase().includes(term));
+ rows.sort((a,b)=>{let l=a[6][scheme],r=b[6][scheme];return sort===0?a[3].localeCompare(b[3]):sort===1?r[0]-l[0]:sort===2?l[1]-r[1]:r[4]-l[4]});
+ let vals=rows.map(r=>r[6][scheme]),codes=new Set(rows.map(r=>r[3]));
+ kpis('stats',[['纳入标的',rows.length],['收益中位数',rows.length?signed(med(vals.map(r=>r[0])))+'%':'—','ink'],['最大回撤中位数',rows.length?fmt(med(vals.map(r=>r[1])))+'%':'—','risk'],['止盈卖出 / 完成',sum(vals.map(r=>r[3]))+' / '+sum(vals.map(r=>r[4]))]]);
+ table('matrix',['标的','A 收益','B 收益','C 收益','D 收益','所选收益','所选回撤','交易笔数','完成次数'],rows.map(r=>{let f=r[6],s=f[scheme];return ['<b>'+esc(r[3])+'</b>'+esc(r[4]),...['A','B','C','D'].map(k=>pc(f[k][0])),'<strong>'+pc(s[0])+'</strong>',fmt(s[1])+'%',s[5],s[4]]}));
+ $('warn').textContent=scope==='股票'?'按可拆分份额作规则对照。实际 A 股受整手与最低佣金影响，8,000 元通常无法按层交易。':'每只独立模拟。未达到窗口历史条件的基金已排除。红色为正收益，绿色为负收益。';
+ eventTable('events',db.events.filter(e=>e.period===period&&e.category===(scope==='股票'?'股票':'基金')&&e.mode===(scope==='14:00'?scope:'净值')&&e.strategy===scheme&&codes.has(e.code)));
+}
+function historyTable(){let a=db.history.filter(r=>r.strategy===$('hs').value).sort((a,b)=>b.complete-a.complete||a.code.localeCompare(b.code));
+ kpis('tot',[['完成过的基金',a.filter(x=>x.complete).length+' / '+a.length],['达标周期',sum(a.map(x=>x.touches))],['止盈卖出笔数',sum(a.map(x=>x.fills))],['完成减仓次数',sum(a.map(x=>x.complete)),'ink']]);
+ table('all',['基金','首日','收益','回撤','卖出 / 完成','止盈卖出日期'],a.map(r=>[name(r),r.start,pc(r.ret),fmt(r.dd)+'%',r.fills+' / '+r.complete,r.dates||'—']))}
+options('scheme',Object.keys(labels).slice(0,10));options('hs',['A','B','C','D']);
+$('scheme').value='D';$('scope').onchange=setperiod;for(let k of ['period','scheme','sort'])$(k).onchange=matrix;
+$('search').oninput=matrix;$('hs').onchange=historyTable;$('clock').onchange=account;$('alt').onchange=roll;
+roll();account();setperiod();historyTable();let timer;window.onresize=()=>{clearTimeout(timer);timer=setTimeout(()=>{roll();account()},100)};
+</script></body></html>

@@ -59,6 +59,9 @@ class BacktestPoolSpec:
     confirm_days: int = 1
     market: str = "CN"
     rules: dict | None = None
+    fee_tiers: list[tuple[int, float]] | None = None
+    free_hold_days: int | None = None
+    fee_label: str = ""
 
 
 @dataclass
@@ -71,6 +74,7 @@ class BacktestOptions:
     rebound_recycle: bool = False      # Rule #6: after hitting >= max_buy_layers-0.5, recycle back to daily_target on rebound
     cash_yield_annual_pct: float = 0.0 # Optional idle cash money-market yield (e.g. 1.5% 余额宝)
     include_fees: bool = True          # Realistic redemption/purchase fees
+    trailing_stop_pct: float = 0.0     # >0 enables trailing profit-lock: arm at profit_take_ratio, sell on pullback >= X%
 
 
 def _default_min_hold_days(spec: BacktestPoolSpec) -> int:
@@ -78,6 +82,8 @@ def _default_min_hold_days(spec: BacktestPoolSpec) -> int:
         return max(0, int(spec.min_hold_days))
     if spec.asset_type.upper() != "OFF_FUND":
         return 0
+    if spec.free_hold_days is not None and spec.free_hold_days > 0:
+        return int(spec.free_hold_days)
     return 30 if spec.share_class.upper() == "A" else 7
 
 
@@ -98,6 +104,11 @@ def _sell_fee_rate(spec: BacktestPoolSpec, held_days: int, include_fees: bool) -
     atype = spec.asset_type.upper()
     if atype != "OFF_FUND":
         return 0.0003 + (0.0005 if atype == "A_STOCK" else 0.001 if atype == "HK_STOCK" else 0.0)
+    if spec.fee_tiers:
+        for upper_days, rate in spec.fee_tiers:
+            if held_days < int(upper_days):
+                return float(rate)
+        return 0.0
     if held_days < 7:
         return 0.015
     if spec.share_class.upper() == "A" and held_days < 30:
@@ -190,6 +201,9 @@ def simulate_pool(
     cycle_realized = 0.0
     total_realized = 0.0
     hit_rebound_high_water = False
+    trailing_armed = False
+    trailing_peak_nav = 0.0
+    trailing_pct = max(0.0, float(options.trailing_stop_pct or 0.0))
 
     stats = {
         "buy_count": 0,
@@ -367,6 +381,9 @@ def simulate_pool(
     dca_step_amt = spec.budget / max(1, len(dca_days))
     dca_cash = float(spec.budget)
     dca_units = 0.0
+    # 4. 100% Risk-Free Money Market Fund (余额宝 1.5%/yr)
+    mmf_cash = float(spec.budget)
+    mmf_daily_rate = 0.015 / 365.0
 
     prev_day = first_bar.day
     prev_nav = first_bar.adj_nav
@@ -377,17 +394,20 @@ def simulate_pool(
     sell_tiers = rules["sell_tiers"]
 
     for idx, bar in enumerate(window):
-        # Idle cash interest (if enabled)
-        if idx > 0 and daily_cash_rate > 0:
+        # Idle cash interest (if enabled) & 1.5% risk-free MMF benchmark
+        if idx > 0:
             cal_days = max(0, (bar.day - prev_day).days)
-            if cal_days > 0 and cash > 0:
-                interest = cash * daily_cash_rate * cal_days
-                cash += interest
-                stats["cash_interest"] += interest
-            if cal_days > 0 and bh_same_cash > 0:
-                bh_same_cash += bh_same_cash * daily_cash_rate * cal_days
-            if cal_days > 0 and dca_cash > 0:
-                dca_cash += dca_cash * daily_cash_rate * cal_days
+            if cal_days > 0:
+                mmf_cash += mmf_cash * mmf_daily_rate * cal_days
+            if daily_cash_rate > 0 and cal_days > 0:
+                if cash > 0:
+                    interest = cash * daily_cash_rate * cal_days
+                    cash += interest
+                    stats["cash_interest"] += interest
+                if bh_same_cash > 0:
+                    bh_same_cash += bh_same_cash * daily_cash_rate * cal_days
+                if dca_cash > 0:
+                    dca_cash += dca_cash * daily_cash_rate * cal_days
 
         # Mechanical Weekly DCA step
         if bar.day in dca_days and dca_cash >= 0.5:
@@ -422,8 +442,30 @@ def simulate_pool(
         day_trade_amt = 0.0
 
         if idx > 0:
-            # Priority 1: 25% profit protection clearance to base layer
-            if rules["profit_take_enabled"] and cycle_profit >= profit_target and holding_val > base_amt + 5.0:
+            # Priority 1: 25% profit protection clearance (fixed immediate OR trailing pullback mode)
+            trigger_tp = False
+            tp_note = ""
+            if rules["profit_take_enabled"] and holding_val > base_amt + 5.0:
+                if trailing_pct <= 0.0:
+                    if cycle_profit >= profit_target:
+                        trigger_tp = True
+                        tp_note = f"累计周期收益 +{cycle_profit:.0f} 元达 {round(spec.profit_take_ratio*100):g}% 保收益线，清到底仓 {spec.base_layers:g} 层"
+                else:
+                    if cycle_profit >= profit_target and not trailing_armed:
+                        trailing_armed = True
+                        trailing_peak_nav = nav
+                    if trailing_armed:
+                        if nav > trailing_peak_nav:
+                            trailing_peak_nav = nav
+                        pullback_pct = ((trailing_peak_nav - nav) / trailing_peak_nav * 100.0) if trailing_peak_nav > 0 else 0.0
+                        if pullback_pct >= trailing_pct and cycle_profit > 0:
+                            trigger_tp = True
+                            tp_note = (
+                                f"移动止盈触发：达 {round(spec.profit_take_ratio*100):g}% 线后从高点回撤 {pullback_pct:.1f}% ≥ {trailing_pct:g}%，"
+                                f"锁盈 +{cycle_profit:.0f} 元并清到底仓 {spec.base_layers:g} 层"
+                            )
+
+            if trigger_tp:
                 need_sell = max(0.0, holding_val - base_amt)
                 sold = _sell_fifo(
                     bar.day,
@@ -431,7 +473,7 @@ def simulate_pool(
                     need_sell,
                     "TAKE_PROFIT_25",
                     chg,
-                    f"累计周期收益 +{cycle_profit:.0f} 元达 {round(spec.profit_take_ratio*100):g}% 保收益线，清到底仓 {spec.base_layers:g} 层",
+                    tp_note,
                     only_eligible=bool(rules["only_sell_eligible"]),
                     before_layers=current_layers,
                 )
@@ -445,6 +487,8 @@ def simulate_pool(
                     rem_cost = sum(l.units * l.cost_per_unit for l in lots)
                     if rem_val <= base_amt * 1.35:
                         cycle_realized = -(rem_val - rem_cost)
+                        trailing_armed = False
+                        trailing_peak_nav = 0.0
                 elif rules["only_sell_eligible"]:
                     stats["blocked_7d_count"] += 1
 
@@ -566,6 +610,7 @@ def simulate_pool(
                 "bh_full": _r2(bh_full_units * nav),
                 "bh_same": _r2(bh_same_units * nav + bh_same_cash),
                 "dca": _r2(dca_units * nav + dca_cash),
+                "mmf": _r2(mmf_cash),
                 "action": day_action,
                 "trade_amount": _r2(day_trade_amt),
             }
@@ -579,6 +624,7 @@ def simulate_pool(
     bh_full_eqs = [d["bh_full"] for d in daily_series]
     bh_same_eqs = [d["bh_same"] for d in daily_series]
     dca_eqs = [d["dca"] for d in daily_series]
+    mmf_eqs = [d["mmf"] for d in daily_series]
 
     final_eq = strat_eqs[-1]
     profit = final_eq - spec.budget
@@ -594,6 +640,8 @@ def simulate_pool(
     bh_same_ret = bh_same_profit / spec.budget * 100.0
     dca_profit = dca_eqs[-1] - spec.budget
     dca_ret = dca_profit / spec.budget * 100.0
+    mmf_profit = mmf_eqs[-1] - spec.budget
+    mmf_ret = mmf_profit / spec.budget * 100.0
 
     dd_strat = _compute_drawdown(strat_eqs, dates_str)
     dd_bh_full = _compute_drawdown(bh_full_eqs, dates_str)
@@ -609,6 +657,8 @@ def simulate_pool(
             "market": spec.market,
             "confirm_days": spec.confirm_days,
             "min_hold_days": min_hold,
+            "free_hold_days": spec.free_hold_days if spec.free_hold_days is not None else min_hold,
+            "fee_label": spec.fee_label or (f"满{min_hold}天0费" if spec.asset_type.upper() == "OFF_FUND" and min_hold > 0 else "场内无锁定期"),
             "budget": _r2(spec.budget),
             "layer_amount": _r2(layer_amt),
             "start_date": window[0].day.isoformat(),
@@ -670,6 +720,15 @@ def simulate_pool(
                 "max_drawdown_amount": dd_dca["max_dd_amount"],
                 "sharpe": _compute_sharpe(dca_eqs),
             },
+            "money_market": {
+                "final_equity": _r2(mmf_eqs[-1]),
+                "profit": _r2(mmf_profit),
+                "return_pct": _r2(mmf_ret),
+                "annualized_pct": _compute_annualized_pct(mmf_ret, cal_span),
+                "max_drawdown_pct": 0.0,
+                "max_drawdown_amount": 0.0,
+                "sharpe": 0.0,
+            },
         },
         "daily": daily_series,
         "trades": trades,
@@ -719,16 +778,32 @@ def _generate_insights(portfolio: dict, pool_results: list[dict], options: Backt
             f"机械执行高抛低吸产生 {alpha_vs_same:+.2f} 元差额，说明本区间内纪律操作{verdict}。"
         )
 
-    # 3. Structural bottlenecks observed
+    # 3. Structural bottlenecks & real fee schedule alerts
+    long_lock_pools = [
+        f"{pr['pool']['name']}({pr['pool']['code']}·{pr['pool'].get('fee_label', '')})"
+        for pr in pool_results
+        if pr["pool"]["asset_type"] == "OFF_FUND" and int(pr["pool"].get("free_hold_days") or 7) > 7
+    ]
+    if long_lock_pools:
+        insights.append(
+            f"实查官方费率提醒：{'、'.join(long_lock_pools)} 并非满 7 天免费，已按真实 0 赎回费天数自动锁定（总手续费 ¥{m['total_fees']:.2f}）。"
+        )
     if st["blocked_7d_count"] > 0:
         insights.append(
-            f"满 7 天免赎回费规则共拦截了 {st['blocked_7d_count']} 次大涨止盈（避免 1.5% 惩罚费），"
-            f"提示在急跌后立刻 V 反的行情里，场外联接基金做超短 T 天然受 7 天锁定期约束。"
+            f"0 赎回费锁定期共拦截了 {st['blocked_7d_count']} 次大涨止盈（避免赎回费剥皮），"
+            f"提示在急跌后立刻 V 反的行情里，场外联接基金做超短 T 天然受免赎回费持有期约束。"
+        )
+    if options.cash_yield_annual_pct <= 0.0 and m["avg_utilization_pct"] < 55.0:
+        mmf = portfolio["benchmarks"].get("money_market")
+        mmf_note = f"（同期 100% 余额宝 1.5% 稳赚 {mmf['profit']:+.2f} 元 / {mmf['return_pct']:+.2f}%）" if mmf else ""
+        insights.append(
+            f"现金拖累提示：当前平均仓位仅 {m['avg_utilization_pct']:.1f}%，超半数资金闲置且未计息{mmf_note}；建议勾选「闲置现金 1.5% 余额宝计息」查看真实落地表现。"
         )
     if st["take_profit_25_count"] > 0:
+        mode_txt = f"移动止盈（回撤 ≥{options.trailing_stop_pct:g}%）" if options.trailing_stop_pct > 0 else "25% 保收益线"
         insights.append(
-            f"区间内触发 {st['take_profit_25_count']} 次 25% 保收益线一键清到底仓，有效锁住了波段利润；"
-            f"但如果后续遇到单边大牛市，只留 1 层底仓会踏空后半段主升浪。"
+            f"区间内触发 {st['take_profit_25_count']} 次 {mode_txt}清到底仓，有效锁住了波段利润；"
+            f"若担心单边主升浪卖飞，可对比开启「移动止盈」的效果。"
         )
     if st["blocked_max_layers_count"] > 0:
         insights.append(
@@ -753,6 +828,9 @@ def run_portfolio_backtest(
         if not info:
             raise ValueError(f"缺少标的 {spec.code} 的历史净值数据")
         # Enrich spec name/market/confirm_days if caller left defaults
+        raw_tiers = info.get("fee_tiers") or []
+        parsed_tiers = [(int(t[0]), float(t[1])) for t in raw_tiers if isinstance(t, (list, tuple)) and len(t) == 2]
+        info_free_days = info.get("free_hold_days")
         enriched = BacktestPoolSpec(
             name=spec.name or info["name"],
             code=info["code"],
@@ -770,6 +848,9 @@ def run_portfolio_backtest(
             confirm_days=spec.confirm_days if spec.confirm_days is not None else info["confirm_days"],
             market=spec.market or info["market"],
             rules=spec.rules,
+            fee_tiers=spec.fee_tiers if spec.fee_tiers is not None else (parsed_tiers or None),
+            free_hold_days=spec.free_hold_days if spec.free_hold_days is not None else (int(info_free_days) if info_free_days else None),
+            fee_label=spec.fee_label or str(info.get("fee_label") or ""),
         )
         res = simulate_pool(enriched, info["bars"], options)
         res["pool"]["data_source"] = info.get("source", "")
@@ -783,7 +864,7 @@ def run_portfolio_backtest(
 
     port_daily: list[dict] = []
     for d in all_dates:
-        eq = hold = cash_sum = bh_f = bh_s = dca_s = 0.0
+        eq = hold = cash_sum = bh_f = bh_s = dca_s = mmf_s = 0.0
         for i, mp in enumerate(per_pool_maps):
             pt = mp.get(d)
             if pt is not None:
@@ -797,6 +878,7 @@ def run_portfolio_backtest(
                 bh_f += b
                 bh_s += b
                 dca_s += b
+                mmf_s += b
             else:
                 eq += cur["equity"]
                 hold += cur["holding"]
@@ -804,6 +886,7 @@ def run_portfolio_backtest(
                 bh_f += cur["bh_full"]
                 bh_s += cur["bh_same"]
                 dca_s += cur["dca"]
+                mmf_s += cur["mmf"]
         util = (hold / total_budget * 100.0) if total_budget > 0 else 0.0
         port_daily.append(
             {
@@ -815,6 +898,7 @@ def run_portfolio_backtest(
                 "bh_full": _r2(bh_f),
                 "bh_same": _r2(bh_s),
                 "dca": _r2(dca_s),
+                "mmf": _r2(mmf_s),
             }
         )
 
@@ -824,6 +908,7 @@ def run_portfolio_backtest(
     bh_f_eqs = [p["bh_full"] for p in port_daily]
     bh_s_eqs = [p["bh_same"] for p in port_daily]
     dca_eqs = [p["dca"] for p in port_daily]
+    mmf_eqs = [p["mmf"] for p in port_daily]
 
     profit = eqs[-1] - total_budget
     ret_pct = (profit / total_budget * 100.0) if total_budget > 0 else 0.0
@@ -856,6 +941,8 @@ def run_portfolio_backtest(
     bhs_ret = bhs_profit / total_budget * 100.0
     dca_profit = dca_eqs[-1] - total_budget
     dca_ret = dca_profit / total_budget * 100.0
+    mmf_profit = mmf_eqs[-1] - total_budget
+    mmf_ret = mmf_profit / total_budget * 100.0
 
     all_trades = sorted(
         [t for pr in pool_results for t in pr["trades"]],
@@ -914,6 +1001,15 @@ def run_portfolio_backtest(
                 "max_drawdown_amount": dd_dca["max_dd_amount"],
                 "sharpe": _compute_sharpe(dca_eqs),
             },
+            "money_market": {
+                "final_equity": _r2(mmf_eqs[-1]),
+                "profit": _r2(mmf_profit),
+                "return_pct": _r2(mmf_ret),
+                "annualized_pct": _compute_annualized_pct(mmf_ret, cal_span),
+                "max_drawdown_pct": 0.0,
+                "max_drawdown_amount": 0.0,
+                "sharpe": 0.0,
+            },
         },
         "daily": port_daily,
     }
@@ -928,6 +1024,7 @@ def run_portfolio_backtest(
             "rebound_recycle": options.rebound_recycle,
             "cash_yield_annual_pct": options.cash_yield_annual_pct,
             "include_fees": options.include_fees,
+            "trailing_stop_pct": options.trailing_stop_pct,
         },
         "portfolio": portfolio,
         "pools": pool_results,

@@ -585,6 +585,27 @@ table.dataTbl tr.highlightRow {
   margin-bottom: 6px;
 }
 .poolResHead strong { font-size: 14px; }
+.poolFeeRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.feePill {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--down-bg);
+  color: var(--down);
+}
+.feePill.warn {
+  background: var(--amber-bg);
+  color: var(--amber);
+}
 .poolResMeta {
   display: grid;
   grid-template-columns: 1fr 1fr;

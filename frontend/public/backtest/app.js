@@ -67,6 +67,20 @@
       ],
       mild_dip_layers: 0.25,
     },
+    trailing_8: {
+      buy_tiers: [
+        { drop_gte: 8.0, add_min: 2.0, add_max: 2.0 },
+        { drop_gte: 6.0, add_min: 1.5, add_max: 2.0 },
+        { drop_gte: 4.0, add_min: 1.0, add_max: 1.0 },
+        { drop_gte: 3.0, add_min: 0.5, add_max: 1.0 },
+      ],
+      sell_tiers: [
+        { rise_gte: 8.0, mode: 'FRACTION', value: 0.5, label: '减仓 1/2' },
+        { rise_gte: 5.0, mode: 'FRACTION', value: 0.3333, label: '减仓 1/3' },
+        { rise_gte: 4.0, mode: 'FRACTION', value: 0.25, label: '减仓 1/4' },
+      ],
+      mild_dip_layers: 0.25,
+    },
     '77_sym2': {
       buy_tiers: [
         { drop_gte: 8.0, add_min: 2.0, add_max: 2.0 },
@@ -113,9 +127,9 @@
 
   function defaultPools() {
     return [
-      { name: '机器人(易方达C)', code: '020973', asset_type: 'OFF_FUND', share_class: 'C', budget: 4000 },
-      { name: '恒生科技(华夏C)', code: '013403', asset_type: 'OFF_FUND', share_class: 'C', budget: 2000 },
-      { name: '软件服务(嘉实C)', code: '012620', asset_type: 'OFF_FUND', share_class: 'C', budget: 2000 },
+      { name: '机器人(易方达C)', code: '020973', asset_type: 'OFF_FUND', share_class: 'C', lock_mode: 'auto', budget: 4000 },
+      { name: '恒生科技(华夏C)', code: '013403', asset_type: 'OFF_FUND', share_class: 'C', lock_mode: 'auto', budget: 2000 },
+      { name: '软件服务(嘉实C)', code: '012620', asset_type: 'OFF_FUND', share_class: 'C', lock_mode: 'auto', budget: 2000 },
     ];
   }
 
@@ -209,10 +223,11 @@
             </select>
           </label>
           <label class="fieldLabel">锁定期
-            <select data-class="${idx}">
-              <option value="C" ${p.share_class === 'C' ? 'selected' : ''}>C类7天</option>
-              <option value="A" ${p.share_class === 'A' ? 'selected' : ''}>A类30天</option>
-              <option value="ETF" ${p.share_class === 'ETF' ? 'selected' : ''}>无锁</option>
+            <select data-lock="${idx}">
+              <option value="auto" ${(p.lock_mode || 'auto') === 'auto' ? 'selected' : ''}>自动0费</option>
+              <option value="7" ${p.lock_mode === '7' ? 'selected' : ''}>强制7天</option>
+              <option value="30" ${p.lock_mode === '30' ? 'selected' : ''}>强制30天</option>
+              <option value="0" ${p.lock_mode === '0' ? 'selected' : ''}>无锁0天</option>
             </select>
           </label>
         </div>
@@ -239,13 +254,18 @@
       sel.addEventListener('change', () => {
         const i = Number(sel.getAttribute('data-atype'));
         pools[i].asset_type = sel.value;
-        if (sel.value !== 'OFF_FUND') pools[i].share_class = 'ETF';
+        if (sel.value !== 'OFF_FUND') {
+          pools[i].share_class = 'ETF';
+          pools[i].lock_mode = '0';
+        } else {
+          pools[i].lock_mode = 'auto';
+        }
         renderPoolEditor();
       });
     });
-    wrap.querySelectorAll('[data-class]').forEach((sel) => {
+    wrap.querySelectorAll('[data-lock]').forEach((sel) => {
       sel.addEventListener('change', () => {
-        pools[Number(sel.getAttribute('data-class'))].share_class = sel.value;
+        pools[Number(sel.getAttribute('data-lock'))].lock_mode = sel.value;
       });
     });
   }
@@ -320,6 +340,7 @@
       code: String(code).trim(),
       asset_type: atype,
       share_class: shareClass,
+      lock_mode: atype === 'OFF_FUND' ? 'auto' : '0',
       budget: 2000,
     });
     renderPoolEditor();
@@ -382,9 +403,13 @@
         sellTiers = JSON.parse(JSON.stringify(def.sell_tiers));
         renderTierEditors();
       }
-      if (currentPreset === '77_let_run') {
+      if (currentPreset === '77_let_run' || currentPreset === 'trailing_8') {
         document.getElementById('initialLayers').value = '5';
+      } else if (currentPreset === '77') {
+        document.getElementById('initialLayers').value = '3';
       }
+      const trailEl = document.getElementById('optTrailingStop');
+      if (trailEl) trailEl.checked = currentPreset === 'trailing_8';
       void runBacktest();
     });
   });
@@ -407,6 +432,8 @@
 
     const takePct = Math.max(5, Number(document.getElementById('optTakePct').value) || 25) / 100.0;
     const maxLayers = Math.max(2, Math.min(10, Number(document.getElementById('optMaxLayers').value) || 8));
+    const trailingOn = Boolean(document.getElementById('optTrailingStop')?.checked);
+    const trailingVal = trailingOn ? Math.max(2, Math.min(30, Number(document.getElementById('optTrailingPct')?.value) || 8)) : 0.0;
     const sharedRules = {
       preset: 'custom',
       only_sell_eligible: document.getElementById('optOnlyEligible').checked,
@@ -426,22 +453,28 @@
       rebound_recycle: document.getElementById('optRecycle').checked,
       cash_yield_annual_pct: document.getElementById('optCashYield').checked ? 1.5 : 0.0,
       include_fees: true,
+      trailing_stop_pct: trailingVal,
       preset: 'custom',
       shared_rules: sharedRules,
-      pools: pools.map((p) => ({
-        name: p.name,
-        code: p.code,
-        asset_type: p.asset_type,
-        share_class: p.share_class,
-        budget: Number(p.budget) || 2000,
-        total_layers: 10,
-        max_buy_layers: maxLayers,
-        safe_min_layers: 2,
-        safe_max_layers: 3,
-        daily_target_layers: 5,
-        profit_take_ratio: takePct,
-        base_layers: 1,
-      })),
+      pools: pools.map((p) => {
+        const lm = p.lock_mode || 'auto';
+        const minHoldDays = lm === 'auto' ? null : Number(lm);
+        return {
+          name: p.name,
+          code: p.code,
+          asset_type: p.asset_type,
+          share_class: p.share_class,
+          min_hold_days: minHoldDays,
+          budget: Number(p.budget) || 2000,
+          total_layers: 10,
+          max_buy_layers: maxLayers,
+          safe_min_layers: 2,
+          safe_max_layers: 3,
+          daily_target_layers: 5,
+          profit_take_ratio: takePct,
+          base_layers: 1,
+        };
+      }),
     };
 
     try {
@@ -484,6 +517,7 @@
     const bh = port.benchmarks.buy_hold_full;
     const bhs = port.benchmarks.buy_hold_same_init;
     const dca = port.benchmarks.weekly_dca;
+    const mmf = port.benchmarks.money_market;
 
     document.getElementById('kpiSpan').textContent = `${port.start_date} ~ ${port.end_date}`;
     const kpiP = document.getElementById('kpiProfit');
@@ -497,10 +531,10 @@
     document.getElementById('kpiDdSub').textContent = `满仓死拿 -${bh.max_drawdown_pct.toFixed(2)}%（少回撤 ${saved >= 0 ? saved.toFixed(2) : '0.00'}%）`;
 
     document.getElementById('kpiUtil').textContent = `${m.avg_utilization_pct.toFixed(1)}%`;
-    document.getElementById('kpiUtilSub').textContent = `占资回报 ${fmtPct(m.roi_on_used_capital_pct)} · 期末持仓 ${fmtMoney(m.end_holding)}`;
+    document.getElementById('kpiUtilSub').textContent = `占资回报 ${fmtPct(m.roi_on_used_capital_pct)} · 闲钱息 ${fmtMoney(st.cash_interest)}`;
 
     document.getElementById('kpiTrades').textContent = `买${st.buy_count} / 卖${st.sell_count}`;
-    document.getElementById('kpiTradesSub').textContent = `25%清仓 ${st.take_profit_25_count} 次 · 7天拦 ${st.blocked_7d_count} · 安全仓拦 ${st.blocked_safe_count}`;
+    document.getElementById('kpiTradesSub').textContent = `止盈清仓 ${st.take_profit_25_count} 次 · 0费锁拦 ${st.blocked_7d_count} · 实扣费 ${fmtMoney(m.total_fees)}`;
 
     // Benchmarks table
     const rows = [
@@ -508,6 +542,7 @@
       { name: '基准 A：期初满仓死拿（100% 投入）', data: bh },
       { name: `基准 B：同初始 ${lastResult.options.initial_layers} 层不动（剥离 T 收益）`, data: bhs },
       { name: '基准 C：机械每周定投（等额分批）', data: dca },
+      ...(mmf ? [{ name: '基准 D：100% 余额宝（1.5% 无风险货基）', data: mmf }] : []),
     ];
     document.getElementById('benchBody').innerHTML = rows
       .map(
@@ -549,10 +584,16 @@
       const b = pr.benchmarks.buy_hold_full;
       const card = document.createElement('div');
       card.className = 'poolResCard' + (activePoolIdx === idx ? ' active' : '');
+      const isLongLock = pp.asset_type === 'OFF_FUND' && Number(pp.free_hold_days || 7) > 7;
+      const feeText = pp.fee_label || (pp.min_hold_days ? `满${pp.min_hold_days}天0费` : '无锁');
       card.innerHTML = `
         <div class="poolResHead">
           <strong>${pp.name} <span class="mono" style="font-size:11.5px;color:var(--muted)">${pp.code}</span></strong>
           <span class="mono ${pnlCls(pm.profit)}" style="font-weight:800">${fmtMoney(pm.profit, true)}</span>
+        </div>
+        <div class="poolFeeRow">
+          <span class="feePill ${isLongLock ? 'warn' : ''}">${feeText}</span>
+          <span class="mono" style="font-size:11px;color:var(--muted)">执行锁 ${pp.min_hold_days}天 · 费用 ${fmtMoney(pm.total_fees)}</span>
         </div>
         <div class="poolResMeta">
           <span>策略收益：<b class="mono ${pnlCls(pm.return_pct)}">${fmtPct(pm.return_pct)}</b></span>

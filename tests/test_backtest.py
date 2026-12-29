@@ -14,7 +14,7 @@ from backend.app.funds.backtest import (
     run_portfolio_backtest,
     simulate_pool,
 )
-from backend.app.funds.history import NavBar, _build_adj_bars_from_raw
+from backend.app.funds.history import NavBar, _build_adj_bars_from_raw, _parse_fee_schedule_text
 from backend.app.main import create_app
 
 
@@ -46,6 +46,86 @@ class BacktestEngineUnitTest(unittest.TestCase):
         self.assertEqual(len(bars), 3)
         self.assertAlmostEqual(bars[1].adj_nav, 1.212, places=4)
         self.assertAlmostEqual(bars[2].adj_nav, 1.212 * 1.02, places=4)
+
+    def test_qdii_holiday_zero_equity_return_preserves_nav_jump(self):
+        # Eastmoney pingzhongdata sets equityReturn=0 on post-holiday QDII / ramp-up points even when unit_nav jumps
+        bars = _build_adj_bars_from_raw(
+            [
+                (date(2025, 1, 2), 1.00, 0.0, ""),
+                (date(2025, 1, 6), 1.05, 0.0, ""),
+                (date(2025, 1, 7), 0.95, 2.0, "每份派现金0.12元分红"),
+            ]
+        )
+        self.assertAlmostEqual(bars[1].adj_nav, 1.05, places=4)
+        self.assertAlmostEqual(bars[1].pct_chg, 5.0, places=3)
+        self.assertAlmostEqual(bars[2].adj_nav, 1.05 * 1.02, places=4)
+
+    def test_parse_fee_schedule_text_7d_and_30d(self):
+        tiers7, free7, label7 = _parse_fee_schedule_text("小于等于6天 1.50% 大于等于7天 0.00%")
+        self.assertEqual(tiers7, [[7, 0.015]])
+        self.assertEqual(free7, 7)
+        self.assertEqual(label7, "满7天0费")
+
+        tiers30, free30, label30 = _parse_fee_schedule_text(
+            "小于7天 1.50% 大于等于7天，小于30天 0.50% 大于等于30天 0.00%"
+        )
+        self.assertEqual(tiers30, [[7, 0.015], [30, 0.005]])
+        self.assertEqual(free30, 30)
+        self.assertIn("满30天0费", label30)
+
+    def test_real_30d_fee_schedule_blocks_until_zero_fee_or_charges_exact_half_pct(self):
+        # Day 0: buy 5 layers. Day 10 (~14 cal days): +5% rally. Day 26 (~36 cal days): +5% rally.
+        pcts = [0.0] * 10 + [5.0] + [0.0] * 15 + [5.0]
+        bars = _make_bars(date(2025, 1, 2), pcts)
+        spec_auto = BacktestPoolSpec(
+            name="恒科C",
+            code="013403",
+            budget=2000.0,
+            share_class="C",
+            fee_tiers=[(7, 0.015), (30, 0.005)],
+            free_hold_days=30,
+            fee_label="满30天0费(7-29天0.5%)",
+        )
+        opts = BacktestOptions(start_date=bars[0].day, end_date=bars[-1].day, initial_layers=5.0)
+        # Auto mode waits for 30 days -> skips day 10 rally, sells on day 26 with ZERO fee!
+        res_auto = simulate_pool(spec_auto, bars, opts)
+        sells_auto = [t for t in res_auto["trades"] if t["action"] == "SELL_RALLY"]
+        self.assertEqual(len(sells_auto), 1)
+        self.assertEqual(sells_auto[0]["date"], bars[-1].day.isoformat())
+        self.assertEqual(sells_auto[0]["fee"], 0.0)
+        self.assertEqual(res_auto["pool"]["min_hold_days"], 30)
+
+        # Forcing min_hold_days=7 sells on day 10 AND deducts real 0.50% redemption fee!
+        spec_7 = BacktestPoolSpec(
+            name="恒科C",
+            code="013403",
+            budget=2000.0,
+            share_class="C",
+            min_hold_days=7,
+            fee_tiers=[(7, 0.015), (30, 0.005)],
+            free_hold_days=30,
+        )
+        res_7 = simulate_pool(spec_7, bars, opts)
+        sells_7 = [t for t in res_7["trades"] if t["action"] == "SELL_RALLY"]
+        self.assertEqual(sells_7[0]["date"], bars[10].day.isoformat())
+        self.assertGreater(sells_7[0]["fee"], 0.0)
+        self.assertAlmostEqual(sells_7[0]["fee"], round(sells_7[0]["amount"] * 0.005, 2), places=2)
+
+    def test_trailing_stop_rides_uptrend_and_sells_on_pullback(self):
+        # Start 5 layers (2000/4000). Steady +1.8% rally pushes profit way past 25% (+1000) to ~+2000,
+        # then a -9% pullback triggers trailing stop (8% threshold), locking far more profit than fixed 25%!
+        pcts = [0.0] * 10 + [1.8] * 40 + [-4.5, -5.0, 0.0]
+        bars = _make_bars(date(2025, 3, 3), pcts)
+        spec = BacktestPoolSpec(name="主升浪", code="018125", budget=4000.0, share_class="C")
+        res_fixed = simulate_pool(
+            spec, bars, BacktestOptions(start_date=bars[0].day, end_date=bars[-1].day, initial_layers=5.0, trailing_stop_pct=0.0)
+        )
+        res_trail = simulate_pool(
+            spec, bars, BacktestOptions(start_date=bars[0].day, end_date=bars[-1].day, initial_layers=5.0, trailing_stop_pct=8.0)
+        )
+        self.assertEqual(res_trail["metrics"]["stats"]["take_profit_25_count"], 1)
+        self.assertGreater(res_trail["metrics"]["profit"], res_fixed["metrics"]["profit"] + 400.0)
+        self.assertIn("money_market", res_trail["benchmarks"])
 
     def test_7day_lock_blocks_early_sell_and_allows_after_7_days(self):
         # Day 0: buy 5 layers on 2025-01-02 (confirm 2025-01-03).
