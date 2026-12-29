@@ -1387,5 +1387,120 @@ class FundApiIsolationTest(unittest.TestCase):
         self.assertNotIn("昨收", body)
 
 
+class FundGlobalPresetTest(unittest.TestCase):
+    def test_77_let_run_preset_and_apply_to_all_pools_endpoint(self):
+        import tempfile
+        from fastapi.testclient import TestClient
+        from backend.app.main import create_app
+
+        with tempfile.TemporaryDirectory() as td:
+            app = create_app(
+                database_url=f"sqlite:///{td}/stock.db",
+                fund_database_url=f"sqlite:///{td}/fund.db",
+            )
+            with TestClient(app) as client:
+                reg = client.post(
+                    "/api/v1/funds/auth/register",
+                    json={"phone": "13911112222", "password": "pass1234", "nickname": "测试", "template": "77"},
+                )
+                self.assertEqual(reg.status_code, 201)
+                token = reg.json()["data"]["access_token"]
+                hdrs = {"Authorization": f"Bearer {token}"}
+
+                # Presets include 77_let_run with min sell tier >= 4%
+                p_resp = client.get("/api/v1/funds/presets", headers=hdrs)
+                self.assertEqual(p_resp.status_code, 200)
+                presets = p_resp.json()["data"]
+                self.assertIn("77_let_run", presets)
+                min_sell = min(t["rise_gte"] for t in presets["77_let_run"]["sell_tiers"])
+                self.assertEqual(min_sell, 4.0)
+
+                # Create a second pool with custom budget to confirm budget is preserved
+                c_resp = client.post(
+                    "/api/v1/funds/pools",
+                    headers=hdrs,
+                    json={"name": "机器人测试", "total_budget": 4000.0},
+                )
+                self.assertEqual(c_resp.status_code, 201)
+
+                # Apply 77_let_run across all pools owned by this user
+                ap = client.post(
+                    "/api/v1/funds/pools/apply-preset",
+                    headers=hdrs,
+                    json={"preset": "77_let_run"},
+                )
+                self.assertEqual(ap.status_code, 200)
+                self.assertGreaterEqual(ap.json()["data"]["updated_count"], 2)
+
+                # Verify dashboard reflects 77_let_run rules while preserving custom 4000 budget
+                dash = client.get("/api/v1/funds/dashboard", headers=hdrs).json()["data"]
+                for p in dash["pools"]:
+                    self.assertEqual(p["pool"]["rules"]["preset"], "77_let_run")
+                    self.assertEqual(min(t["rise_gte"] for t in p["pool"]["rules"]["sell_tiers"]), 4.0)
+                robot = next(p for p in dash["pools"] if p["pool"]["name"] == "机器人测试")
+                self.assertEqual(robot["pool"]["total_budget"], 4000.0)
+
+                # Switch to deep_swing_25 (buy >= 4%, zero daily small sells, 25% clear)
+                ap2 = client.post(
+                    "/api/v1/funds/pools/apply-preset",
+                    headers=hdrs,
+                    json={"preset": "deep_swing_25"},
+                )
+                self.assertEqual(ap2.status_code, 200)
+                dash2 = client.get("/api/v1/funds/dashboard", headers=hdrs).json()["data"]
+                for p in dash2["pools"]:
+                    self.assertEqual(p["pool"]["rules"]["preset"], "deep_swing_25")
+                    self.assertEqual(p["pool"]["rules"]["sell_tiers"], [])
+                    self.assertEqual(min(t["drop_gte"] for t in p["pool"]["rules"]["buy_tiers"]), 4.0)
+
+                # Register directly with deep_swing_25 template
+                reg2 = client.post(
+                    "/api/v1/funds/auth/register",
+                    json={"phone": "13911113333", "password": "pass1234", "nickname": "波段", "template": "deep_swing_25"},
+                )
+                self.assertEqual(reg2.status_code, 201)
+
+    def test_deep_swing_25_live_evaluation_no_999_copy(self):
+        from backend.app.funds.db import RULE_PRESETS
+
+        pool = PoolConfig(
+            id=1,
+            slug="robot",
+            name="机器人",
+            total_budget=4000.0,
+            rules=RULE_PRESETS["deep_swing_25"],
+        )
+        item = _make_item(1, 1, "易方达机器人C", "159530.SZ", 2000.0, 100.0)
+        tx = _make_tx(1, 1, "BUY", "2026-12-01", "2026-12-02", 2000.0, min_hold_days=7)
+
+        # -3.2%: does NOT trigger buy (threshold is -4%)
+        q_m32 = {"159530.SZ": _quote("159530.SZ", 1.0, -3.2)}
+        ev_m32 = evaluate_pool(pool, [(item, [tx])], q_m32, date(2026, 12, 25))
+        self.assertEqual(ev_m32["decision"]["action"], "WATCH_DIP")
+        self.assertFalse(ev_m32["decision"]["has_action"])
+        self.assertIn("-4%", ev_m32["decision"]["headline"])
+
+        # -4.2%: triggers BUY_DIP +1 layer (400 RMB)
+        q_m42 = {"159530.SZ": _quote("159530.SZ", 1.0, -4.2)}
+        ev_m42 = evaluate_pool(pool, [(item, [tx])], q_m42, date(2026, 12, 25))
+        self.assertEqual(ev_m42["decision"]["action"], "BUY_DIP")
+        self.assertEqual(ev_m42["decision"]["suggested_min_amount"], 400.0)
+
+        # +5.5%: zero daily small sells -> SLEEP with clean copy (never "< +999%")
+        q_p55 = {"159530.SZ": _quote("159530.SZ", 1.0, 5.5)}
+        ev_p55 = evaluate_pool(pool, [(item, [tx])], q_p55, date(2026, 12, 25))
+        self.assertEqual(ev_p55["decision"]["action"], "SLEEP")
+        self.assertFalse(ev_p55["decision"]["has_action"])
+        self.assertNotIn("999", ev_p55["decision"]["headline"])
+        self.assertNotIn("999", ev_p55["decision"]["detail"])
+        self.assertIn("不小卖", ev_p55["decision"]["headline"])
+
+        # Cumulative profit reaches 25% of 4000 (1000 RMB) -> TAKE_PROFIT_25 clears to 1 base layer
+        item_rich = _make_item(1, 1, "易方达机器人C", "159530.SZ", 3000.0, 1020.0)
+        ev_tp = evaluate_pool(pool, [(item_rich, [tx])], q_p55, date(2026, 12, 25))
+        self.assertEqual(ev_tp["decision"]["action"], "TAKE_PROFIT_25")
+        self.assertTrue(ev_tp["decision"]["has_action"])
+
+
 if __name__ == "__main__":
     unittest.main()

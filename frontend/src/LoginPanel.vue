@@ -16,7 +16,7 @@ const phone = ref('')
 const accountPassword = ref('')
 const confirmPassword = ref('')
 const nickname = ref('')
-const template = ref<'77' | 'grid' | 'conservative' | 'blank'>('77')
+const template = ref<'77' | 'deep_swing_25' | '77_let_run' | 'grid' | 'conservative' | 'blank'>('77')
 const reveal = ref(false)
 const busy = ref(false)
 const error = ref('')
@@ -227,7 +227,9 @@ onMounted(() => {
             <label>
               初始纪律模板
               <select v-model="template">
-                <option value="77">77 纪律标准</option>
+                <option value="77">77 纪律标准（稳健通用）</option>
+                <option value="deep_swing_25">深跌波段 25%（跌≥4%补·不小卖·高波科技）</option>
+                <option value="77_let_run">77 放飞版（只卖≥4%大涨）</option>
                 <option value="grid">均分网格</option>
                 <option value="conservative">保守早止盈</option>
                 <option value="blank">空白自定义</option>

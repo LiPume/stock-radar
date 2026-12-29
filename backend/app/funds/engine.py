@@ -932,15 +932,27 @@ def evaluate_pool(
                     mild = float(rules["mild_dip_layers"])
                     opt_amt = _round2(min(mild, room_layers) * layer_amount) if mild > 0 else 0.0
                     opt_text = f"或轻补 {mild:g} 层" if mild > 0 else ""
+                    if not buy_tiers:
+                        dip_headline = "😴 下跌不补仓，继续观望"
+                        dip_detail = f"参考 {ref_label}；当前方案未配置下跌补仓档位，保持观望。"
+                    elif mild > 0:
+                        dip_headline = f"😴 小跌（{chg:+.2f}%），安心睡觉{opt_text}"
+                        dip_detail = (
+                            f"参考 {ref_label}（跌幅不足 {min_buy_drop:g}%）；当前 {current_layers:.2f} 层，"
+                            f"按纪律可睡觉，或视盘面补 {mild:g} 层（约 {opt_amt:.0f} 元）。"
+                        )
+                    else:
+                        dip_headline = f"😴 跌幅未达 -{min_buy_drop:g}%（{chg:+.2f}%），安心睡觉"
+                        dip_detail = (
+                            f"参考 {ref_label}（跌幅不足 {min_buy_drop:g}%）；当前 {current_layers:.2f} 层，"
+                            "未达补仓阈值，保持观望。"
+                        )
                     decision = {
                         "action": "WATCH_DIP",
                         "severity": "OK",
                         "has_action": False,
-                        "headline": f"😴 小跌（{chg:+.2f}%），安心睡觉{opt_text}",
-                        "detail": (
-                            f"参考 {ref_label}（跌幅不足 {min_buy_drop:g}%）；当前 {current_layers:.2f} 层，"
-                            + (f"按纪律可睡觉，或视盘面补 {mild:g} 层（约 {opt_amt:.0f} 元）。" if mild > 0 else "未达补仓阈值，保持观望。")
-                        ),
+                        "headline": dip_headline,
+                        "detail": dip_detail,
                         "suggested_min_amount": 0.0,
                         "suggested_max_amount": opt_amt,
                         "suggested_layers_text": f"睡觉 / {mild:g} 层" if mild > 0 else "0 层（睡觉）",
@@ -975,17 +987,34 @@ def evaluate_pool(
         else:
             matched_sell = next((t for t in sell_tiers if chg >= t["rise_gte"]), None)
             if matched_sell is None:
-                decision = {
-                    "action": "SLEEP",
-                    "severity": "OK",
-                    "has_action": False,
-                    "headline": f"😴 平时微涨/震荡（< +{min_sell_rise:g}%），安心睡觉",
-                    "detail": f"参考 {ref_label}，未达 +{min_sell_rise:g}% 止盈触发线，今日无操作信号。",
-                    "suggested_min_amount": 0.0,
-                    "suggested_max_amount": 0.0,
-                    "suggested_layers_text": "0 层（睡觉）",
-                    "sell_fraction": None,
-                }
+                if not sell_tiers:
+                    take_pct_label = f"{pool.profit_take_ratio * 100:g}%"
+                    decision = {
+                        "action": "SLEEP",
+                        "severity": "OK",
+                        "has_action": False,
+                        "headline": f"😴 日常大涨不小卖，静待 {take_pct_label} 清底仓",
+                        "detail": (
+                            f"参考 {ref_label}；当前方案关闭日常小涨止盈，继续持有等待累计收益达 "
+                            f"{take_pct_label}（目标 {profit_target:.0f} 元）后清到底仓。"
+                        ),
+                        "suggested_min_amount": 0.0,
+                        "suggested_max_amount": 0.0,
+                        "suggested_layers_text": "0 层（持有不动）",
+                        "sell_fraction": None,
+                    }
+                else:
+                    decision = {
+                        "action": "SLEEP",
+                        "severity": "OK",
+                        "has_action": False,
+                        "headline": f"😴 平时微涨/震荡（< +{min_sell_rise:g}%），安心睡觉",
+                        "detail": f"参考 {ref_label}，未达 +{min_sell_rise:g}% 止盈触发线，今日无操作信号。",
+                        "suggested_min_amount": 0.0,
+                        "suggested_max_amount": 0.0,
+                        "suggested_layers_text": "0 层（睡觉）",
+                        "sell_fraction": None,
+                    }
             elif rules["safe_guard_enabled"] and current_layers <= pool.safe_min_layers + 1e-6:
                 decision = {
                     "action": "HOLD_SAFE",

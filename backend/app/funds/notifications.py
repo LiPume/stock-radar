@@ -223,6 +223,8 @@ def _pool_verdict_quote(entry: dict) -> str:
         if mild > 0:
             return f"小跌观望（可轻补 {mild:g} 层约 ¥{dec['suggested_max_amount']:.0f}）"
         return "小跌未达补仓线，安心睡觉"
+    if not (pool.get("rules") or {}).get("sell_tiers"):
+        return f"日常不小卖，静待 {pool['profit_take_ratio'] * 100:g}% 清底仓"
     return "平时震荡，未达触发线，安心睡觉"
 
 

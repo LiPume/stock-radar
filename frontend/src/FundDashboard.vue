@@ -48,6 +48,61 @@ const data = ref<FundDashboardData | null>(null)
 const history = ref<FundHistoryData | null>(null)
 const presets = ref<Record<string, PoolRules>>({})
 
+type DisciplinePresetKey = '77' | 'deep_swing_25' | '77_let_run' | 'grid' | 'conservative'
+const DISCIPLINE_PRESET_OPTIONS: {
+  key: DisciplinePresetKey
+  title: string
+  badge: string
+  desc: string
+  warn?: string
+}[] = [
+  {
+    key: '77',
+    title: '77 标准纪律',
+    badge: '稳健通用',
+    desc: '跌≥3%分批补，涨≥2%起卖，回撤最浅，适配宽基与均衡组合。',
+  },
+  {
+    key: 'deep_swing_25',
+    title: '深跌波段 25%',
+    badge: '高波实测最高',
+    desc: '跌≥4%才补，日常大涨不小卖，赚满 25% 一键清到底仓 1 层。',
+    warn: '仅适机器人/软件/半导体等高波周期科技，避开长期阴跌赛道。',
+  },
+  {
+    key: '77_let_run',
+    title: '77 放飞版',
+    badge: '只卖≥4%',
+    desc: '跌≥3%补，去掉 2% 小涨档，折中兼顾大涨落袋与拿住利润。',
+    warn: '宽基/黄金等低波标的极少涨超 4%，容易长期持仓不动。',
+  },
+  {
+    key: 'grid',
+    title: '均分网格',
+    badge: '震荡横盘',
+    desc: '±1.5%~5% 对称分档低吸高抛，适合箱体来回拉锯。',
+  },
+  {
+    key: 'conservative',
+    title: '保守早止盈',
+    badge: '严控回撤',
+    desc: '涨≥1.5% 即分批落袋，跌幅更深才补仓，偏防御型。',
+  },
+]
+const selectedGlobalPreset = ref<DisciplinePresetKey>('77')
+const dataBriefOpen = ref(false)
+
+const activePresetSummary = computed(() => {
+  const list = data.value?.pools || []
+  if (!list.length) return '暂未建方向'
+  const keys = Array.from(new Set(list.map((p) => p.pool.rules?.preset || '77')))
+  if (keys.length === 1) {
+    const hit = DISCIPLINE_PRESET_OPTIONS.find((o) => o.key === keys[0])
+    return hit ? `全部：${hit.title}` : '全部：自定义规则'
+  }
+  return '各方向独立混配'
+})
+
 const activeIndex = ref(0)
 const deckRef = ref<HTMLElement | null>(null)
 const expandedItems = ref<Record<number, boolean>>({})
@@ -1056,7 +1111,8 @@ function openPoolModal(p: FundPoolView | null, expandRules = false) {
   void ensurePresets()
 }
 
-function applyRulePreset(key: string) {
+async function applyRulePreset(key: string) {
+  await ensurePresets()
   const chosen = presets.value[key]
   Object.assign(ruleDraft, cloneRules(chosen))
   ruleDraft.preset = key
@@ -1386,6 +1442,12 @@ function openSettings() {
   if (!data.value) return
   modalError.value = ''
   Object.assign(settingsForm, data.value.settings)
+  const keys = Array.from(new Set((data.value.pools || []).map((p) => p.pool.rules?.preset || '77')))
+  if (keys.length === 1 && DISCIPLINE_PRESET_OPTIONS.some((o) => o.key === keys[0])) {
+    selectedGlobalPreset.value = keys[0] as DisciplinePresetKey
+  } else {
+    selectedGlobalPreset.value = '77'
+  }
   sendkeyInput.value = ''
   showWechatGuide.value = !data.value.status.sendkey_configured
   showPwdChange.value = false
@@ -1393,6 +1455,28 @@ function openSettings() {
   pwdForm.new_password = ''
   disciplineOpen.value = false
   settingsOpen.value = true
+}
+
+async function applyGlobalPreset() {
+  if (busy.value) return
+  const poolCount = data.value?.pools.length || 0
+  if (!poolCount) {
+    modalError.value = '请先至少创建一个投资方向后再应用纪律'
+    return
+  }
+  modalError.value = ''
+  busy.value = true
+  error.value = ''
+  try {
+    const res = await fundApi.applyPreset({ preset: selectedGlobalPreset.value })
+    const hit = DISCIPLINE_PRESET_OPTIONS.find((o) => o.key === selectedGlobalPreset.value)
+    note.value = `已将「${hit?.title || selectedGlobalPreset.value}」应用到全部 ${res.updated_count} 个方向（持仓与预算不变）`
+    await load(false)
+  } catch (e) {
+    modalError.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
 }
 
 async function saveSendkey() {
@@ -1842,11 +1926,14 @@ onMounted(() => {
 
           <div class="fd-rCard rally">
             <strong>大涨止盈 · {{ activePool.pool.rules.only_sell_eligible ? '仅卖满7天' : '不限天数' }}</strong>
-            <div class="fd-rGrid">
+            <div v-if="activePool.pool.rules.sell_tiers.length" class="fd-rGrid">
               <template v-for="t in [...activePool.pool.rules.sell_tiers].reverse()" :key="t.rise_gte">
                 <span>涨 ≥ {{ t.rise_gte }}%</span><b>{{ formatSellTier(t) }}</b>
               </template>
             </div>
+            <p v-else>
+              日常大涨 <b>不小卖</b>，保留筹码等待累计赚满 <b>{{ Math.round(activePool.pool.profit_take_ratio * 100) }}%</b> 一键清到底仓。
+            </p>
           </div>
 
           <div class="fd-rCard safe">
@@ -1880,6 +1967,7 @@ onMounted(() => {
             <button class="linkBtn" @click="showFullNotice = !showFullNotice">
               {{ showFullNotice ? '收起备忘' : '查看全文' }}
             </button>
+            <button type="button" class="linkBtn" @click="dataBriefOpen = true">回测数据</button>
             <a class="linkBtn" href="./quickstart/?from=app">指南 ↗</a>
             <a class="linkBtn" href="./backtest/?from=app">回测 ↗</a>
           </div>
@@ -2241,10 +2329,43 @@ onMounted(() => {
         </button>
 
         <div v-if="showRuleEditor" class="fd-ruleEditor">
+          <div class="fd-ruleBar">
+            <span class="fd-ruleBarLbl">快捷切换方案</span>
+            <button type="button" class="fd-dataBriefBtn" @click="dataBriefOpen = true">
+              <van-icon aria-hidden="true" name="bar-chart-o" />回测数据
+            </button>
+          </div>
           <div class="quickChips">
-            <button type="button" class="chipBtn" @click="applyRulePreset('77')">77 纪律</button>
-            <button type="button" class="chipBtn" @click="applyRulePreset('grid')">均分网格</button>
-            <button type="button" class="chipBtn" @click="applyRulePreset('conservative')">保守止盈</button>
+            <button type="button" class="chipBtn" :class="{ activeChip: ruleDraft.preset === '77' }" @click="applyRulePreset('77')">
+              77 标准
+            </button>
+            <button
+              type="button"
+              class="chipBtn"
+              :class="{ activeChip: ruleDraft.preset === 'deep_swing_25' }"
+              @click="applyRulePreset('deep_swing_25')"
+            >
+              深跌波段25%
+            </button>
+            <button
+              type="button"
+              class="chipBtn"
+              :class="{ activeChip: ruleDraft.preset === '77_let_run' }"
+              @click="applyRulePreset('77_let_run')"
+            >
+              77 放飞(≥4%)
+            </button>
+            <button type="button" class="chipBtn" :class="{ activeChip: ruleDraft.preset === 'grid' }" @click="applyRulePreset('grid')">
+              均分网格
+            </button>
+            <button
+              type="button"
+              class="chipBtn"
+              :class="{ activeChip: ruleDraft.preset === 'conservative' }"
+              @click="applyRulePreset('conservative')"
+            >
+              保守止盈
+            </button>
           </div>
           <div class="line"><span>仅卖已满期（满7天）份额</span><van-switch v-model="ruleDraft.only_sell_eligible" size="20px" /></div>
           <div class="line"><span>≤安全仓下限一律不减仓</span><van-switch v-model="ruleDraft.safe_guard_enabled" size="20px" /></div>
@@ -2269,6 +2390,9 @@ onMounted(() => {
             <strong>大涨止盈档位</strong>
             <button type="button" class="fd-tinyBtn" @click="addSellTier">+ 加一档</button>
           </div>
+          <p v-if="!ruleDraft.sell_tiers.length" class="fd-emptyTierNote">
+            当前关闭日常大涨小卖，仅等待累计赚满保收益线一键清到底仓（点右上角「+ 加一档」可恢复日内止盈）。
+          </p>
           <div v-for="(t, i) in ruleDraft.sell_tiers" :key="'s' + i" class="fd-tierRow sell">
             <span>涨≥</span>
             <input v-model.number="t.rise_gte" type="number" step="any" min="0.1" max="50" />
@@ -2347,7 +2471,43 @@ onMounted(() => {
           </ol>
         </div>
 
-        <!-- 3. 提醒时间与纪律备忘 -->
+        <!-- 3. 全局交易纪律方案 -->
+        <div class="fd-setCard">
+          <div class="fd-setRow">
+            <div class="fd-setTitleGrp">
+              <span>交易纪律方案</span>
+              <button type="button" class="fd-dataBriefBtn" @click="dataBriefOpen = true">
+                <van-icon aria-hidden="true" name="bar-chart-o" />回测数据
+              </button>
+            </div>
+            <b>{{ activePresetSummary }}</b>
+          </div>
+          <div class="fd-presetGrid">
+            <button
+              v-for="opt in DISCIPLINE_PRESET_OPTIONS"
+              :key="opt.key"
+              type="button"
+              class="fd-presetCard"
+              :class="{ active: selectedGlobalPreset === opt.key }"
+              @click="selectedGlobalPreset = opt.key"
+            >
+              <div class="fd-presetTop">
+                <strong>{{ opt.title }}</strong>
+                <span class="fd-presetBadge">{{ opt.badge }}</span>
+              </div>
+              <p class="fd-presetDesc">{{ opt.desc }}</p>
+              <p v-if="opt.warn" class="fd-presetWarn">⚠️ {{ opt.warn }}</p>
+            </button>
+          </div>
+          <div class="fd-presetFoot">
+            <button type="button" class="primary compactBtn" :disabled="busy || !(data?.pools.length)" @click="applyGlobalPreset">
+              {{ busy ? '应用中…' : '应用到全部方向' }}
+            </button>
+            <span class="fd-presetHint">单方向也可在「调参数」里分开混配</span>
+          </div>
+        </div>
+
+        <!-- 4. 提醒时间与纪律备忘 -->
         <form @submit.prevent="saveSettings">
           <div class="line">
             <span>开启交易日自动微信日报</span>
@@ -2599,6 +2759,144 @@ onMounted(() => {
           <span>删除此定投计划</span>
         </button>
       </form>
+    </van-popup>
+
+    <!-- 弹窗：极简回测数据速查（摆数据，无废话） -->
+    <van-popup
+      :show="dataBriefOpen"
+      position="bottom"
+      round
+      safe-area-inset-bottom
+      :style="{ maxHeight: '88dvh' }"
+      @click-overlay="dataBriefOpen = false"
+    >
+      <div class="sheet fd-briefSheet">
+        <div class="sectionTitle">
+          <h2>📊 回测核心数据速查</h2>
+          <button type="button" class="iconBtn" aria-label="关闭" @click="dataBriefOpen = false">
+            <van-icon aria-hidden="true" name="cross" />
+          </button>
+        </div>
+
+        <section class="fd-briefSec">
+          <div class="fd-briefHead">
+            <strong>一、4 只高波科技实测（2025–2026）</strong>
+            <span>¥8,000 等权 · 0 赎回费锁 + 1.5% 货基</span>
+          </div>
+          <p class="fd-briefSub">标的：018125 / 020973 / 012620 / 013403</p>
+          <div class="fd-briefTblWrap">
+            <table class="fd-briefTbl">
+              <thead>
+                <tr>
+                  <th>纪律方案</th>
+                  <th>总收益</th>
+                  <th>最大回撤</th>
+                  <th>夏普 / 延1天</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="best">
+                  <td><b>深跌波段 25%</b><small>5层·买≥4%·不小卖</small></td>
+                  <td class="up"><b>+31.4%</b><small>+¥2,514</small></td>
+                  <td class="down">-14.2%</td>
+                  <td><b>0.84</b><small>+30.4%</small></td>
+                </tr>
+                <tr>
+                  <td><b>77 放飞版</b><small>5层·买≥3%·卖≥4%</small></td>
+                  <td class="up">+21.4%<small>+¥1,712</small></td>
+                  <td class="down">-14.7%</td>
+                  <td>0.64<small>+18.2%</small></td>
+                </tr>
+                <tr>
+                  <td><b>77 标准纪律</b><small>3层·买≥3%·卖≥2%</small></td>
+                  <td class="up">+17.5%<small>+¥1,403</small></td>
+                  <td class="down"><b>-8.5%</b></td>
+                  <td>0.73<small>+19.1%</small></td>
+                </tr>
+                <tr>
+                  <td><b>满仓死拿</b><small>10层不动</small></td>
+                  <td class="up">+14.4%<small>+¥1,154</small></td>
+                  <td class="down">-39.2%</td>
+                  <td>0.33<small>—</small></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="fd-briefNote">
+            深跌波段单基：<b>018125 +60.4%</b> · 020973 +24.7% · 012620 +20.9% · 013403 +19.7%（全程仅卖 5 次，¥0 费）
+          </p>
+        </section>
+
+        <section class="fd-briefSec">
+          <div class="fd-briefHead">
+            <strong>二、样本外防过拟合（2021–2026 六年）</strong>
+            <span>8 只高波科技 · 392 组滚动 2 年</span>
+          </div>
+          <div class="fd-briefTblWrap">
+            <table class="fd-briefTbl">
+              <thead>
+                <tr>
+                  <th>纪律方案</th>
+                  <th>6 年实测</th>
+                  <th>2 年中位</th>
+                  <th>最差 10% / 回撤</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="best">
+                  <td><b>深跌波段 25%</b><small>5层起步</small></td>
+                  <td class="up"><b>+38.1%</b></td>
+                  <td class="up"><b>+19.3%</b></td>
+                  <td class="down">-16.4%<small>回撤 -21.3%</small></td>
+                </tr>
+                <tr>
+                  <td><b>77 标准纪律</b><small>3层起步</small></td>
+                  <td class="up">+18.9%</td>
+                  <td class="up">+9.1%</td>
+                  <td class="down"><b>-1.3%</b><small>回撤 -9.9%</small></td>
+                </tr>
+                <tr>
+                  <td><b>77 放飞版</b><small>5层起步</small></td>
+                  <td class="up">+6.5%</td>
+                  <td class="up">+11.5%</td>
+                  <td class="down">-17.1%<small>回撤 -20.9%</small></td>
+                </tr>
+                <tr>
+                  <td><b>满仓死拿</b><small>10层不动</small></td>
+                  <td class="up">+1.3%</td>
+                  <td>—</td>
+                  <td class="down">-44.1%<small>6年回撤</small></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="fd-briefPills">
+            <span>2 年触发 25% 概率：<b>62%</b> vs 77标准 11%</span>
+            <span>胜过 77 标准胜率：<b>68%</b></span>
+            <span>3 层起步版：2 年中位 <b>+18.5%</b> / 最差 10% <b>-12.5%</b></span>
+          </div>
+        </section>
+
+        <section class="fd-briefSec fd-briefRules">
+          <strong>三、3 条硬边界（执行前必看）</strong>
+          <ul>
+            <li>
+              <b>按赛道选纪律：</b>高波周期科技（机器人/软件/半导体/AI）用<b>深跌波段 25%</b>；宽基/黄金/红利用<b>77 标准</b>；长期单边下跌板块严禁硬扛（中概互联 6 年 <b>-52.9%</b>）。
+            </li>
+            <li>
+              <b>闲钱放 1.5% 货基/短债：</b>备用仓位躺活期跑不赢余额宝，放 1.5% 货基后 38 基 6 年中位收益 <b>+5.8% → +13.3%</b>（71% 胜出）。
+            </li>
+            <li>
+              <b>先核实 0 赎回费天数：</b>013403（恒科C）/ 018125（永赢制造C）须满 <b>30 天</b>免佣，020973 / 012620 满 <b>7 天</b>免佣。
+            </li>
+          </ul>
+        </section>
+
+        <div class="fd-briefFoot">
+          <a class="primary compactBtn" href="./backtest/?from=app">去回测实验室自测 ↗</a>
+          <button type="button" class="secondary compactBtn" @click="dataBriefOpen = false">知道了</button>
+        </div>
+      </div>
     </van-popup>
   </section>
 </template>

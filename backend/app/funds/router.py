@@ -22,7 +22,7 @@ class FundRegisterInput(FundPayload):
     phone: str = Field(pattern=r"^1[3-9]\d{9}$")
     password: str = Field(min_length=4, max_length=128)
     nickname: str = Field(default="", max_length=64)
-    template: Literal["77", "grid", "conservative", "blank"] = "77"
+    template: Literal["77", "77_let_run", "deep_swing_25", "grid", "conservative", "blank"] = "77"
 
 
 class FundLoginInput(FundPayload):
@@ -58,6 +58,11 @@ class PoolCreate(FundPayload):
     rules: dict | None = None
     notes: str = Field(default="", max_length=500)
     enabled: bool = True
+
+
+class ApplyPresetInput(FundPayload):
+    preset: Literal["77", "77_let_run", "deep_swing_25", "grid", "conservative"]
+    pool_ids: list[int] | None = None
 
 
 class PoolPatch(FundPayload):
@@ -222,7 +227,7 @@ class BacktestRunInput(FundPayload):
     cash_yield_annual_pct: float = Field(default=0.0, ge=0.0, le=10.0)
     include_fees: bool = True
     trailing_stop_pct: float = Field(default=0.0, ge=0.0, le=40.0)
-    preset: Literal["77", "grid", "conservative", "custom"] = "77"
+    preset: Literal["77", "77_let_run", "deep_swing_25", "grid", "conservative", "custom"] = "77"
     shared_rules: dict | None = None
     pools: list[BacktestPoolInput] = Field(min_length=1, max_length=8)
 
@@ -387,6 +392,22 @@ def create_fund_router(require_fund_user, envelope) -> APIRouter:
     @authed.get("/presets")
     def presets(request: Request):
         return envelope(request, RULE_PRESETS)
+
+    @authed.post("/pools/apply-preset")
+    def apply_preset(
+        request: Request,
+        payload: ApplyPresetInput,
+        user_id: int = Depends(require_fund_user),
+    ):
+        try:
+            res = svc(request).apply_preset_to_pools(
+                payload.preset,
+                pool_ids=payload.pool_ids,
+                user_id=user_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        return envelope(request, res)
 
     @authed.get("/lookup")
     def lookup(request: Request, q: str = Query(min_length=1, max_length=40)):

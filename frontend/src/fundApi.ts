@@ -347,8 +347,12 @@ export function clearFundSession(): void {
 }
 
 export const fundApi = {
-  register: (body: { phone: string; password: string; nickname?: string; template?: '77' | 'grid' | 'conservative' | 'blank' }) =>
-    api<FundSessionResponse>('/funds/auth/register', 'POST', body),
+  register: (body: {
+    phone: string
+    password: string
+    nickname?: string
+    template?: '77' | 'deep_swing_25' | '77_let_run' | 'grid' | 'conservative' | 'blank'
+  }) => api<FundSessionResponse>('/funds/auth/register', 'POST', body),
   login: (body: { phone: string; password: string }) => api<FundSessionResponse>('/funds/auth/login', 'POST', body),
   me: () => api<{ role: 'fund'; user: FundUserProfile }>('/funds/auth/me'),
   logout: () => api<{ logged_out: boolean }>('/funds/auth/logout', 'POST'),
@@ -356,6 +360,10 @@ export const fundApi = {
     api('/funds/auth/change-password', 'POST', body),
   updateSendkey: (sendkey: string) => api<FundUserProfile>('/funds/sendkey', 'PUT', { sendkey }),
   presets: () => api<Record<string, PoolRules>>('/funds/presets'),
+  applyPreset: (body: { preset: '77' | 'deep_swing_25' | '77_let_run' | 'grid' | 'conservative'; pool_ids?: number[] }) =>
+    api<{ preset: string; updated_count: number; pool_ids: number[] }>('/funds/pools/apply-preset', 'POST', body, {
+      timeoutMs: 10000,
+    }),
   lookup: (q: string) => api<LookupAssetItem[]>(`/funds/lookup?q=${encodeURIComponent(q)}`),
   exportData: () => api<Record<string, unknown>>('/funds/account/export'),
   deleteAccount: (password: string) => api('/funds/account/delete', 'POST', { password }),

@@ -67,6 +67,15 @@
       ],
       mild_dip_layers: 0.25,
     },
+    deep_swing_25: {
+      buy_tiers: [
+        { drop_gte: 8.0, add_min: 2.0, add_max: 2.0 },
+        { drop_gte: 6.0, add_min: 1.5, add_max: 2.0 },
+        { drop_gte: 4.0, add_min: 1.0, add_max: 1.0 },
+      ],
+      sell_tiers: [],
+      mild_dip_layers: 0.0,
+    },
     trailing_8: {
       buy_tiers: [
         { drop_gte: 8.0, add_min: 2.0, add_max: 2.0 },
@@ -378,6 +387,9 @@
     bWrap.querySelectorAll('[data-bdel]').forEach((el) => el.addEventListener('click', () => { buyTiers.splice(Number(el.dataset.bdel), 1); renderTierEditors(); }));
 
     sWrap.innerHTML = '';
+    if (!sellTiers.length) {
+      sWrap.innerHTML = '<div class="secHint" style="padding:4px 0">当前关闭日常大涨小卖，仅靠保收益线一键清到底仓</div>';
+    }
     sellTiers.forEach((t, i) => {
       const valDisp = t.mode === 'LAYER' ? `${t.value}层` : `${Math.round(t.value * 100)}%`;
       const row = document.createElement('div');
@@ -403,11 +415,13 @@
         sellTiers = JSON.parse(JSON.stringify(def.sell_tiers));
         renderTierEditors();
       }
-      if (currentPreset === '77_let_run' || currentPreset === 'trailing_8') {
+      if (currentPreset === 'deep_swing_25' || currentPreset === '77_let_run' || currentPreset === 'trailing_8') {
         document.getElementById('initialLayers').value = '5';
       } else if (currentPreset === '77') {
         document.getElementById('initialLayers').value = '3';
       }
+      const mildEl = document.getElementById('optMildDip');
+      if (mildEl && currentPreset === 'deep_swing_25') mildEl.checked = false;
       const trailEl = document.getElementById('optTrailingStop');
       if (trailEl) trailEl.checked = currentPreset === 'trailing_8';
       void runBacktest();

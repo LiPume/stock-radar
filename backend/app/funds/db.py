@@ -54,6 +54,37 @@ DEFAULT_77_RULES: dict = {
 
 RULE_PRESETS: dict[str, dict] = {
     "77": DEFAULT_77_RULES,
+    "77_let_run": {
+        "preset": "77_let_run",
+        "only_sell_eligible": True,
+        "safe_guard_enabled": True,
+        "profit_take_enabled": True,
+        "mild_dip_layers": 0.25,
+        "buy_tiers": [
+            {"drop_gte": 8.0, "add_min": 2.0, "add_max": 2.0},
+            {"drop_gte": 6.0, "add_min": 1.5, "add_max": 2.0},
+            {"drop_gte": 4.0, "add_min": 1.0, "add_max": 1.0},
+            {"drop_gte": 3.0, "add_min": 0.5, "add_max": 1.0},
+        ],
+        "sell_tiers": [
+            {"rise_gte": 8.0, "mode": "FRACTION", "value": 0.5, "label": "减仓 1/2"},
+            {"rise_gte": 5.0, "mode": "FRACTION", "value": 1.0 / 3.0, "label": "减仓 1/3"},
+            {"rise_gte": 4.0, "mode": "FRACTION", "value": 0.25, "label": "减仓 1/4"},
+        ],
+    },
+    "deep_swing_25": {
+        "preset": "deep_swing_25",
+        "only_sell_eligible": True,
+        "safe_guard_enabled": True,
+        "profit_take_enabled": True,
+        "mild_dip_layers": 0.0,
+        "buy_tiers": [
+            {"drop_gte": 8.0, "add_min": 2.0, "add_max": 2.0},
+            {"drop_gte": 6.0, "add_min": 1.5, "add_max": 2.0},
+            {"drop_gte": 4.0, "add_min": 1.0, "add_max": 1.0},
+        ],
+        "sell_tiers": [],
+    },
     "grid": {
         "preset": "grid",
         "only_sell_eligible": True,

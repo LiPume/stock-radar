@@ -2203,6 +2203,248 @@ label small {
   padding: 6px 10px;
   font-size: 13px;
 }
+.fd-presetGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 8px 0 9px;
+}
+.fd-presetCard {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1.5px solid #e2e8f0;
+  background: #ffffff;
+  color: var(--ink);
+  transition: border-color 0.15s, background-color 0.15s;
+}
+.fd-presetCard.active {
+  border-color: var(--blue);
+  background: #eff6ff;
+}
+.fd-presetCard:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+.fd-setTitleGrp {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.fd-dataBriefBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #bfdbfe;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1.5;
+}
+.fd-dataBriefBtn:active {
+  background: #dbeafe;
+}
+.fd-ruleBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.fd-ruleBarLbl {
+  font-size: 12px;
+  font-weight: 650;
+  color: #475569;
+}
+.fd-emptyTierNote {
+  margin: 0 0 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: #eff6ff;
+  color: #1e40af;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.fd-briefSheet {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.fd-briefSec {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 10px 11px;
+}
+.fd-briefHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+.fd-briefHead strong {
+  font-size: 13px;
+  color: #0f172a;
+}
+.fd-briefHead span {
+  font-size: 11px;
+  color: #64748b;
+}
+.fd-briefSub {
+  margin: 0 0 6px;
+  font-size: 11px;
+  color: #64748b;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.fd-briefTblWrap {
+  overflow-x: auto;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  background: #ffffff;
+}
+.fd-briefTbl {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.fd-briefTbl th,
+.fd-briefTbl td {
+  padding: 6px 7px;
+  text-align: right;
+  border-bottom: 1px solid #f1f5f9;
+  vertical-align: middle;
+}
+.fd-briefTbl th:first-child,
+.fd-briefTbl td:first-child {
+  text-align: left;
+}
+.fd-briefTbl th {
+  font-size: 11px;
+  font-weight: 650;
+  color: #64748b;
+  background: #f8fafc;
+  white-space: nowrap;
+}
+.fd-briefTbl tbody tr:last-child td {
+  border-bottom: 0;
+}
+.fd-briefTbl tr.best {
+  background: #eff6ff;
+}
+.fd-briefTbl td small {
+  display: block;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: #64748b;
+  line-height: 1.25;
+}
+.fd-briefTbl td.up {
+  color: #dc2626;
+}
+.fd-briefTbl td.down {
+  color: #16a34a;
+}
+.fd-briefNote {
+  margin: 6px 0 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #475569;
+}
+.fd-briefPills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 7px;
+}
+.fd-briefPills span {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid #dbeafe;
+  color: #1e3a8a;
+}
+.fd-briefRules strong {
+  display: block;
+  font-size: 13px;
+  color: #0f172a;
+  margin-bottom: 5px;
+}
+.fd-briefRules ul {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: #334155;
+  display: grid;
+  gap: 4px;
+}
+.fd-briefFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.fd-briefFoot a,
+.fd-briefFoot button {
+  flex: 1;
+  text-align: center;
+}
+.fd-presetTop {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.fd-presetTop strong {
+  font-size: 13px;
+  color: #0f172a;
+}
+.fd-presetBadge {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #334155;
+}
+.fd-presetCard.active .fd-presetBadge {
+  background: var(--blue);
+  color: #ffffff;
+}
+.fd-presetDesc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #475569;
+}
+.fd-presetWarn {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: #b45309;
+}
+.fd-presetFoot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.fd-presetHint {
+  font-size: 11.5px;
+  color: #64748b;
+}
 .fd-wxGuide {
   margin: 8px 0 2px;
   padding-left: 18px;

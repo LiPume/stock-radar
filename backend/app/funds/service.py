@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from datetime import date, datetime, time, timedelta
 import hashlib
 import os
@@ -380,7 +381,7 @@ class FundService:
             raise FundAuthError(422, "请输入 11 位中国大陆手机号")
         if not 4 <= len(password) <= 128:
             raise FundAuthError(422, "密码长度须在 4 至 128 位之间")
-        if template not in ("77", "grid", "conservative", "blank"):
+        if template not in ("77", "77_let_run", "deep_swing_25", "grid", "conservative", "blank"):
             raise FundAuthError(422, "不支持的起步模板")
 
         now = self.clock().astimezone(SHANGHAI)
@@ -2084,6 +2085,34 @@ class FundService:
                         item.current_value = round(item.current_value + amount, 2)
                     item.updated_at = self.clock().astimezone(SHANGHAI).isoformat(timespec="seconds")
             return True
+
+    def apply_preset_to_pools(
+        self,
+        preset: str,
+        *,
+        pool_ids: list[int] | None = None,
+        user_id: int | None = None,
+    ) -> dict:
+        if preset not in RULE_PRESETS:
+            raise ValueError(f"不支持的纪律方案：{preset}")
+        uid = user_id if user_id is not None else self.get_owner_id()
+        now = self.clock().astimezone(SHANGHAI).isoformat(timespec="seconds")
+        rules_copy = deepcopy(RULE_PRESETS[preset])
+        with self.db.sessions.begin() as session:
+            stmt = select(FundPool).where(FundPool.user_id == uid)
+            if pool_ids is not None:
+                stmt = stmt.where(FundPool.id.in_(pool_ids))
+            pools = list(session.scalars(stmt.order_by(FundPool.sort_order, FundPool.id)).all())
+            updated_ids: list[int] = []
+            for pool in pools:
+                pool.rules_json = deepcopy(rules_copy)
+                pool.updated_at = now
+                updated_ids.append(pool.id)
+            return {
+                "preset": preset,
+                "updated_count": len(updated_ids),
+                "pool_ids": updated_ids,
+            }
 
     def get_settings(self, user_id: int | None = None) -> dict:
         uid = user_id if user_id is not None else self.get_owner_id()

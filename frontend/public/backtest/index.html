@@ -9,7 +9,7 @@
       content="基于真实历史官方净值与前复权日线，自由调整时间、基金标的与 77 交易纪律参数，对比满仓死拿与每周定投的收益与最大回撤。"
     />
     <link rel="icon" type="image/png" href="../icon-192.png" />
-    <link rel="stylesheet" href="./style.css?v=2" />
+    <link rel="stylesheet" href="./style.css?v=3" />
   </head>
   <body>
     <header class="topbar">
@@ -76,6 +76,7 @@
           </div>
           <div class="chipRow" id="strategyPresets" style="margin-bottom: 10px">
             <button type="button" class="chip active" data-preset="77">77 标准纪律</button>
+            <button type="button" class="chip" data-preset="deep_swing_25">深跌波段25%(不小卖)</button>
             <button type="button" class="chip" data-preset="77_let_run">77 放飞版(只卖≥4%)</button>
             <button type="button" class="chip" data-preset="trailing_8">移动止盈防卖飞</button>
             <button type="button" class="chip" data-preset="77_sym2">对称±2%入场</button>
@@ -296,6 +297,6 @@
       </main>
     </div>
 
-    <script src="./app.js?v=2"></script>
+    <script src="./app.js?v=3"></script>
   </body>
 </html>
