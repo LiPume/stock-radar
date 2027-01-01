@@ -1057,3 +1057,206 @@ def lookup_assets(query: str, *, enrich_holdings: bool = True) -> list[dict]:
                 break
 
     return results[:8]
+
+
+# ---------------------------------------------------------------------------
+# Real-time off-exchange fund subscription / SIP status & daily purchase limit
+# ---------------------------------------------------------------------------
+
+_PURCHASE_STATUS_CACHE: dict[str, tuple[float, str, dict]] = {}
+_PURCHASE_STATUS_TTL_SECONDS = 900.0  # 15 min per-day cache
+
+
+def _parse_limit_amount(raw: object) -> float | None:
+    """Parse daily purchase limit in CNY (returns None for unlimited / >= 1e8)."""
+    if raw is None:
+        return None
+    text = str(raw).strip().replace(",", "")
+    if not text or "无限" in text or text in ("---", "--", "-"):
+        return None
+    mult = 1.0
+    if "亿" in text:
+        mult = 1e8
+        text = text.replace("亿元", "").replace("亿", "")
+    elif "万" in text:
+        mult = 1e4
+        text = text.replace("万元", "").replace("万", "")
+    text = text.replace("元", "").strip()
+    try:
+        val = float(text) * mult
+    except ValueError:
+        return None
+    if not math.isfinite(val) or val <= 0 or val >= 1e8:
+        return None
+    return round(val, 2)
+
+
+def _fetch_purchase_status_mobapi(code: str, timeout: float = 5.0) -> dict | None:
+    qs = urlencode(
+        {
+            "FCODE": code,
+            "deviceid": "stockradar",
+            "plat": "Android",
+            "product": "EFund",
+            "version": "6.5.5",
+        }
+    )
+    url = f"https://fundmobapi.eastmoney.com/FundMNewApi/FundMNBasicInformation?{qs}"
+    req = Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36",
+            "Referer": "https://fund.eastmoney.com/",
+        },
+    )
+    opener = build_opener(NoKeyRedirect())
+    with opener.open(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    datas = payload.get("Datas")
+    if not isinstance(datas, Mapping) or not datas:
+        return None
+    sgzt = str(datas.get("SGZT") or "").strip()
+    shzt = str(datas.get("SHZT") or "").strip()
+    dtzt_raw = datas.get("DTZT")
+    buy_raw = datas.get("BUY")
+
+    if isinstance(buy_raw, bool):
+        buy_open = buy_raw
+    elif str(buy_raw).strip().lower() in ("false", "0"):
+        buy_open = False
+    else:
+        buy_open = True
+
+    if dtzt_raw is None or str(dtzt_raw).strip() == "":
+        dt_open = buy_open
+    else:
+        dt_open = str(dtzt_raw).strip().lower() not in ("0", "false", "暂停", "不支持")
+
+    suspended_kw = any(k in sgzt for k in ("暂停", "封闭", "终止", "清算"))
+    sip_open = bool(buy_open and dt_open and not suspended_kw)
+    daily_limit = _parse_limit_amount(datas.get("MAXSG"))
+
+    return {
+        "fund_code": code,
+        "ok": True,
+        "sgzt": sgzt or ("开放申购" if sip_open else "暂停申购"),
+        "shzt": shzt,
+        "sip_open": sip_open,
+        "daily_limit": daily_limit,
+        "source": "eastmoney-mobapi",
+        "checked_at": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+    }
+
+
+def _fetch_purchase_status_jjfl(code: str, timeout: float = 6.0) -> dict | None:
+    url = f"https://fundf10.eastmoney.com/jjfl_{code}.html"
+    req = Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0",
+            "Referer": "https://fund.eastmoney.com/",
+        },
+    )
+    opener = build_opener(NoKeyRedirect())
+    with opener.open(req, timeout=timeout) as resp:
+        html = resp.read().decode("utf-8", errors="ignore")
+    clean = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
+    m_dt = re.search(r"定投状态\s+(\S+)", clean)
+    m_lim = re.search(r"日累计申购限额\s+(\S+)", clean)
+    m_sg = re.search(r"交易状态[\s\S]{0,80}?申购状态\s+(\S+)", clean)
+    if not m_dt and not m_sg:
+        return None
+    dt_text = m_dt.group(1) if m_dt else ""
+    sg_text = m_sg.group(1) if m_sg else ""
+    suspended_kw = any(k in sg_text for k in ("暂停", "封闭")) or any(k in dt_text for k in ("暂停", "不支持"))
+    sip_open = not suspended_kw
+    daily_limit = _parse_limit_amount(m_lim.group(1) if m_lim else None)
+    return {
+        "fund_code": code,
+        "ok": True,
+        "sgzt": sg_text or ("开放申购" if sip_open else "暂停申购"),
+        "shzt": "",
+        "sip_open": sip_open,
+        "daily_limit": daily_limit,
+        "source": "eastmoney-jjfl",
+        "checked_at": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+    }
+
+
+def fetch_fund_purchase_status(fund_code: str, *, force: bool = False) -> dict:
+    """Fetch real-time off-exchange fund subscription / SIP status and daily limit."""
+    code = normalize_fund_code(fund_code)
+    if not code:
+        return {"fund_code": "", "ok": False, "sip_open": True, "daily_limit": None, "sgzt": "", "source": "none"}
+
+    today_str = datetime.now(SHANGHAI).date().isoformat()
+    now_ts = datetime.now(SHANGHAI).timestamp()
+    if not force:
+        cached = _PURCHASE_STATUS_CACHE.get(code)
+        if cached and cached[1] == today_str and (now_ts - cached[0]) < _PURCHASE_STATUS_TTL_SECONDS:
+            return dict(cached[2])
+
+    for fn in (_fetch_purchase_status_mobapi, _fetch_purchase_status_jjfl):
+        try:
+            res = fn(code)
+            if res and res.get("ok"):
+                _PURCHASE_STATUS_CACHE[code] = (now_ts, today_str, res)
+                return dict(res)
+        except (HTTPError, URLError, HTTPException, TimeoutError, OSError, ValueError, KeyError):
+            continue
+
+    return {
+        "fund_code": code,
+        "ok": False,
+        "sgzt": "",
+        "shzt": "",
+        "sip_open": True,
+        "daily_limit": None,
+        "source": "unavailable",
+        "checked_at": datetime.now(SHANGHAI).isoformat(timespec="seconds"),
+    }
+
+
+def fetch_fund_purchase_statuses(fund_codes: Sequence[str]) -> dict[str, dict]:
+    """Batch-fetch real-time subscription/SIP status for multiple 6-digit off-exchange fund codes."""
+    clean_codes = list(dict.fromkeys(c for c in (normalize_fund_code(x) for x in fund_codes) if c))
+    if not clean_codes:
+        return {}
+    if len(clean_codes) == 1:
+        return {clean_codes[0]: fetch_fund_purchase_status(clean_codes[0])}
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    out: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=min(6, len(clean_codes))) as pool:
+        for code, st in zip(clean_codes, pool.map(fetch_fund_purchase_status, clean_codes)):
+            out[code] = st
+    return out
+
+
+def evaluate_sip_purchase_gate(status: Mapping | None, sip_amount: float) -> tuple[bool, str | None]:
+    """Decide whether an off-exchange SIP installment can proceed today.
+
+    Returns `(allowed, skip_reason)`:
+    - Conservative on network errors (`status is None` or `not status.get("ok")`): allows SIP so
+      transient upstream hiccups never silently drop ordinary A-share SIPs.
+    - Skips when `sip_open` is False (e.g. QDII 暂停申购 / 暂停定投).
+    - Skips when `daily_limit` is explicitly set and strictly below `sip_amount`
+      (matching Alipay's rule where over-limit SIP fails and skips the current installment).
+    """
+    if not status or not status.get("ok"):
+        return True, None
+    if not status.get("sip_open", True):
+        sgzt = str(status.get("sgzt") or "").strip()
+        if sgzt and any(k in sgzt for k in ("暂停", "封闭", "终止")):
+            return False, f"今日{sgzt}，已自动跳过"
+        return False, "今日暂停定投，已自动跳过"
+    limit = status.get("daily_limit")
+    if limit is not None:
+        try:
+            lim_val = float(limit)
+        except (TypeError, ValueError):
+            lim_val = 0.0
+        if 0 < lim_val < float(sip_amount) - 1e-6:
+            return False, f"今日限购 ¥{lim_val:g}（低于定投 ¥{float(sip_amount):g}），已自动跳过"
+    return True, None

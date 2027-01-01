@@ -83,6 +83,9 @@ export interface FundSipPlan {
   start_date: string
   next_run_date: string
   last_run_date: string | null
+  last_skip_date?: string | null
+  last_skip_reason?: string
+  can_undo_last?: boolean
   min_hold_days: number | null
   total_runs: number
   total_invested: number
@@ -429,6 +432,17 @@ export const fundApi = {
     }),
   deleteSip: (id: number) =>
     api<{ id: number; dashboard?: FundDashboardData }>(`/funds/sips/${id}`, 'DELETE', undefined, { timeoutMs: 12000 }),
+  skipNextSip: (id: number) =>
+    api<FundSipPlan & { skipped_date: string; dashboard?: FundDashboardData }>(`/funds/sips/${id}/skip-next`, 'POST', undefined, {
+      timeoutMs: 12000,
+    }),
+  undoLastSip: (id: number) =>
+    api<FundSipPlan & { undone_date: string; undone_amount: number; dashboard?: FundDashboardData }>(
+      `/funds/sips/${id}/undo-last`,
+      'POST',
+      undefined,
+      { timeoutMs: 12000 },
+    ),
   updateSettings: (body: FundSettings) =>
     api<FundSettings>('/funds/settings', 'PUT', body, { timeoutMs: 10000, retries: 1 }),
 }

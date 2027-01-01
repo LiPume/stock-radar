@@ -68,8 +68,10 @@ from .notifications import (
 from .quotes import (
     SIX_DIGIT_RE,
     compute_off_fund_snapshot,
+    evaluate_sip_purchase_gate,
     fetch_etf_snapshots,
     fetch_fund_holdings,
+    fetch_fund_purchase_statuses,
     fetch_official_fund_nav,
     infer_hk_index_for_fund,
     infer_market_and_confirm,
@@ -113,6 +115,7 @@ class FundService:
         quote_fetcher=fetch_etf_snapshots,
         nav_fetcher=fetch_official_fund_nav,
         holdings_fetcher=fetch_fund_holdings,
+        purchase_status_fetcher=None,
         asset_lookup=lookup_assets,
         sender=send_fund_message,
         clock=current_time,
@@ -123,6 +126,13 @@ class FundService:
         self._uses_custom_quote_fetcher = quote_fetcher is not fetch_etf_snapshots
         self.nav_fetcher = nav_fetcher
         self.holdings_fetcher = holdings_fetcher
+        if purchase_status_fetcher is not None:
+            self.purchase_status_fetcher = purchase_status_fetcher
+        elif self._uses_custom_quote_fetcher:
+            # Offline test harnesses inject a custom quote_fetcher; keep SIP tests network-free unless overridden.
+            self.purchase_status_fetcher = lambda _codes: {}
+        else:
+            self.purchase_status_fetcher = fetch_fund_purchase_statuses
         self.asset_lookup = asset_lookup
         self.sender = sender
         self.clock = clock
@@ -939,16 +949,38 @@ class FundService:
         executed: list[dict] = []
 
         with self._sip_lock:
+            today_off_codes: list[str] = []
             with self.db.sessions() as probe:
-                q = select(FundSipPlan.id).where(
+                q = select(FundSipPlan.id, FundSipPlan.fund_item_id, FundSipPlan.next_run_date).where(
                     FundSipPlan.enabled.is_(True),
                     FundSipPlan.next_run_date <= cutoff_str,
                 )
                 if user_id is not None:
                     q = q.where(FundSipPlan.user_id == user_id)
-                due_ids = list(probe.scalars(q).all())
+                probe_rows = list(probe.execute(q).all())
+                due_ids = [int(r[0]) for r in probe_rows]
+                if probe_rows and is_trading:
+                    today_item_ids = {int(r[1]) for r in probe_rows if r[2] == today_str}
+                    if today_item_ids:
+                        off_items = probe.scalars(
+                            select(FundItem).where(
+                                FundItem.id.in_(today_item_ids),
+                                FundItem.enabled.is_(True),
+                            )
+                        ).all()
+                        for it in off_items:
+                            if (it.asset_type or "OFF_FUND").upper() == "OFF_FUND" and (it.fund_code or "").strip():
+                                today_off_codes.append(it.fund_code.strip())
             if not due_ids:
                 return executed
+
+            # Query live subscription / SIP suspension & daily limit OUTSIDE the SQLite write transaction.
+            purchase_statuses: dict[str, dict] = {}
+            if today_off_codes:
+                try:
+                    purchase_statuses = dict(self.purchase_status_fetcher(today_off_codes) or {})
+                except Exception:
+                    purchase_statuses = {}
 
             with self.db.sessions.begin() as session:
                 plans = session.scalars(
@@ -981,6 +1013,8 @@ class FundService:
 
                     iterations = 0
                     item_market = (item.market or "CN").upper()
+                    item_atype = (item.asset_type or "OFF_FUND").upper()
+                    item_fcode = (item.fund_code or "").strip()
                     while plan.next_run_date <= cutoff_str and iterations < 60:
                         iterations += 1
                         run_dt = date.fromisoformat(plan.next_run_date)
@@ -997,6 +1031,37 @@ class FundService:
                         existing_tx = session.scalar(
                             select(FundTransaction.id).where(FundTransaction.sip_key == skey)
                         )
+
+                        # Live QDII / off-exchange fund suspension or daily purchase-limit gate (today only).
+                        if existing_tx is None and run_str == today_str and item_atype == "OFF_FUND" and item_fcode:
+                            allowed, skip_reason = evaluate_sip_purchase_gate(
+                                purchase_statuses.get(item_fcode), amount
+                            )
+                            if not allowed:
+                                plan.last_skip_date = run_str
+                                plan.last_skip_reason = skip_reason or "今日暂停申购，已自动跳过"
+                                next_dt = compute_next_sip_date(
+                                    plan.frequency,
+                                    start_dt,
+                                    weekday=plan.weekday,
+                                    day_of_month=plan.day_of_month,
+                                    after_date=run_dt,
+                                    market=item_market,
+                                )
+                                plan.next_run_date = next_dt.isoformat()
+                                plan.updated_at = stamp
+                                executed.append(
+                                    {
+                                        "plan_id": plan.id,
+                                        "fund_item_id": item.id,
+                                        "trade_date": run_str,
+                                        "amount": amount,
+                                        "skipped": True,
+                                        "reason": plan.last_skip_reason,
+                                    }
+                                )
+                                continue
+
                         if existing_tx is None:
                             confirm_str = estimate_confirm_date(run_dt, True, confirm_days=cdays).isoformat()
                             note_text = f"自动定投 · {sched_label}"
@@ -1020,6 +1085,9 @@ class FundService:
                             item.updated_at = stamp
                             touched_items.add(item.id)
                             plan.last_run_date = run_str
+                            if plan.last_skip_date and plan.last_skip_date < run_str:
+                                plan.last_skip_date = None
+                                plan.last_skip_reason = ""
                             plan.total_runs = int(plan.total_runs or 0) + 1
                             plan.total_invested = round(float(plan.total_invested or 0.0) + amount, 2)
                             executed.append(
@@ -1273,7 +1341,23 @@ class FundService:
                 .order_by(FundTransaction.id)
             ).all()
             today_sips = [{"item_name": r[1], "amount": float(r[0])} for r in sip_rows]
-            title, body, has_action = format_daily_report(evaluated, now, today_sips=today_sips)
+            skip_rows = session.execute(
+                select(FundSipPlan.last_skip_reason, FundItem.name)
+                .join(FundItem, FundSipPlan.fund_item_id == FundItem.id)
+                .where(
+                    FundSipPlan.user_id == uid,
+                    FundSipPlan.last_skip_date == today_str,
+                )
+                .order_by(FundSipPlan.id)
+            ).all()
+            skipped_sips = [
+                {"item_name": r[1], "reason": (r[0] or "暂停申购，已跳过")}
+                for r in skip_rows
+                if r[0]
+            ]
+            title, body, has_action = format_daily_report(
+                evaluated, now, today_sips=today_sips, skipped_sips=skipped_sips
+            )
             report = FundReport(
                 user_id=uid,
                 trade_date=now.date().isoformat(),
@@ -1331,7 +1415,15 @@ class FundService:
             force=True,
         )
 
-    def _sip_view(self, plan: FundSipPlan, item_name: str, pool_name: str, item_market: str = "CN") -> dict:
+    def _sip_view(
+        self,
+        plan: FundSipPlan,
+        item_name: str,
+        pool_name: str,
+        item_market: str = "CN",
+        *,
+        can_undo_last: bool = False,
+    ) -> dict:
         return {
             "id": plan.id,
             "fund_item_id": plan.fund_item_id,
@@ -1348,6 +1440,9 @@ class FundService:
             "start_date": plan.start_date,
             "next_run_date": plan.next_run_date,
             "last_run_date": plan.last_run_date,
+            "last_skip_date": plan.last_skip_date,
+            "last_skip_reason": plan.last_skip_reason or "",
+            "can_undo_last": bool(can_undo_last),
             "min_hold_days": plan.min_hold_days,
             "total_runs": int(plan.total_runs or 0),
             "total_invested": round(float(plan.total_invested or 0.0), 2),
@@ -1410,11 +1505,26 @@ class FundService:
                 .where(FundSipPlan.user_id == uid)
                 .order_by(FundSipPlan.enabled.desc(), FundSipPlan.id.asc())
             ).all()
+            candidate_keys = [
+                f"sip-{sp.id}-{sp.last_run_date}"
+                for sp in raw_sips
+                if sp.last_run_date
+            ]
+            existing_sip_keys = (
+                set(
+                    session.scalars(
+                        select(FundTransaction.sip_key).where(FundTransaction.sip_key.in_(candidate_keys))
+                    ).all()
+                )
+                if candidate_keys
+                else set()
+            )
             sip_views: list[dict] = []
             sips_by_item: dict[int, list[dict]] = {}
             for sp in raw_sips:
                 iname, pname, imkt = item_meta.get(int(sp.fund_item_id), ("未知标的", "", "CN"))
-                sv = self._sip_view(sp, iname, pname, imkt)
+                can_undo = bool(sp.last_run_date and f"sip-{sp.id}-{sp.last_run_date}" in existing_sip_keys)
+                sv = self._sip_view(sp, iname, pname, imkt, can_undo_last=can_undo)
                 sip_views.append(sv)
                 sips_by_item.setdefault(int(sp.fund_item_id), []).append(sv)
             for p in pools:
@@ -1887,6 +1997,100 @@ class FundService:
                 return False
             session.delete(plan)
             return True
+
+    def skip_next_sip(self, sip_id: int, *, user_id: int | None = None) -> dict | None:
+        """Manually skip the plan's upcoming installment (e.g. Alipay channel suspension / personal skip)."""
+        uid = user_id if user_id is not None else self.get_owner_id()
+        now_dt = self.clock().astimezone(SHANGHAI)
+        stamp = now_dt.isoformat(timespec="seconds")
+        with self._sip_lock:
+            with self.db.sessions.begin() as session:
+                plan = session.scalar(
+                    select(FundSipPlan).where(FundSipPlan.id == sip_id, FundSipPlan.user_id == uid)
+                )
+                if plan is None:
+                    return None
+                skipped_date = plan.next_run_date
+                bound_item = session.get(FundItem, plan.fund_item_id)
+                item_market = ((bound_item.market if bound_item else None) or "CN").upper()
+                start_dt = date.fromisoformat(plan.start_date)
+                next_dt = compute_next_sip_date(
+                    plan.frequency,
+                    start_dt,
+                    weekday=plan.weekday,
+                    day_of_month=plan.day_of_month,
+                    after_date=date.fromisoformat(skipped_date),
+                    market=item_market,
+                )
+                plan.last_skip_date = skipped_date
+                plan.last_skip_reason = "手动跳过本期"
+                plan.next_run_date = next_dt.isoformat()
+                plan.updated_at = stamp
+                next_str = plan.next_run_date
+
+        dash = self.dashboard(user_id=uid)
+        found = next((s for s in dash["sip_plans"] if s["id"] == sip_id), None)
+        return {
+            **(found or {"id": sip_id}),
+            "skipped_date": skipped_date,
+            "next_run_date": next_str,
+            "dashboard": dash,
+        }
+
+    def undo_last_sip(self, sip_id: int, *, user_id: int | None = None) -> dict | None:
+        """Undo the most recent auto-booked SIP transaction and deduct its amount from holdings."""
+        uid = user_id if user_id is not None else self.get_owner_id()
+        now_dt = self.clock().astimezone(SHANGHAI)
+        stamp = now_dt.isoformat(timespec="seconds")
+        with self._sip_lock:
+            with self.db.sessions.begin() as session:
+                plan = session.scalar(
+                    select(FundSipPlan).where(FundSipPlan.id == sip_id, FundSipPlan.user_id == uid)
+                )
+                if plan is None:
+                    return None
+                if not plan.last_run_date:
+                    raise ValueError("该定投尚无可撤销的自动记账记录")
+                undone_date = plan.last_run_date
+                skey = f"sip-{plan.id}-{undone_date}"
+                tx = session.scalar(
+                    select(FundTransaction).where(FundTransaction.sip_key == skey)
+                )
+                if tx is None:
+                    raise ValueError("最近一次定投记录已不存在，无需重复撤销")
+                undone_amt = round(float(tx.amount), 2)
+                item_id = int(tx.fund_item_id)
+                session.execute(delete(FundTransaction).where(FundTransaction.id == tx.id))
+                self._recompute_item_lots(session, item_id)
+                item = session.get(FundItem, item_id)
+                if item is not None:
+                    item.current_value = round(max(0.0, float(item.current_value) - undone_amt), 2)
+                    item.updated_at = stamp
+
+                prev_tx_date = session.scalar(
+                    select(FundTransaction.trade_date)
+                    .where(
+                        FundTransaction.fund_item_id == item_id,
+                        FundTransaction.sip_key.like(f"sip-{plan.id}-%"),
+                    )
+                    .order_by(FundTransaction.trade_date.desc(), FundTransaction.id.desc())
+                    .limit(1)
+                )
+                plan.last_run_date = prev_tx_date
+                plan.total_runs = max(0, int(plan.total_runs or 0) - 1)
+                plan.total_invested = round(max(0.0, float(plan.total_invested or 0.0) - undone_amt), 2)
+                plan.last_skip_date = undone_date
+                plan.last_skip_reason = f"已手动撤销（¥{undone_amt:g}）"
+                plan.updated_at = stamp
+
+        dash = self.dashboard(user_id=uid)
+        found = next((s for s in dash["sip_plans"] if s["id"] == sip_id), None)
+        return {
+            **(found or {"id": sip_id}),
+            "undone_date": undone_date,
+            "undone_amount": undone_amt,
+            "dashboard": dash,
+        }
 
     def sync_item_position(
         self,

@@ -259,6 +259,7 @@ def format_daily_report(
     now: datetime,
     *,
     today_sips: list[dict] | None = None,
+    skipped_sips: list[dict] | None = None,
 ) -> tuple[str, str, bool]:
     local = now.astimezone(SHANGHAI)
     enabled = [p for p in evaluated_pools if p["pool"]["enabled"]]
@@ -298,6 +299,9 @@ def format_daily_report(
     if today_sips:
         sip_parts = [f"{_short_fund_name(s['item_name'])} ¥{float(s['amount']):.0f}" for s in today_sips]
         sections.append("📅 **今日定投**：" + "、".join(sip_parts))
+    if skipped_sips:
+        skip_parts = [f"{_short_fund_name(s['item_name'])}（{s['reason']}）" for s in skipped_sips]
+        sections.append("⏭️ **定投跳过**：" + "、".join(skip_parts))
 
     # 3-column mobile overview table (keeps user's exact direction order)
     if enabled:

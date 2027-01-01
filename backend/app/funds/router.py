@@ -653,6 +653,31 @@ def create_fund_router(require_fund_user, envelope) -> APIRouter:
             raise HTTPException(404, "未找到该定投计划")
         return envelope(request, {"id": sip_id, "dashboard": svc(request).dashboard(user_id=user_id)})
 
+    @authed.post("/sips/{sip_id}/skip-next")
+    def skip_next_sip(
+        request: Request,
+        sip_id: int,
+        user_id: int = Depends(require_fund_user),
+    ):
+        row = svc(request).skip_next_sip(sip_id, user_id=user_id)
+        if row is None:
+            raise HTTPException(404, "未找到该定投计划")
+        return envelope(request, row)
+
+    @authed.post("/sips/{sip_id}/undo-last")
+    def undo_last_sip(
+        request: Request,
+        sip_id: int,
+        user_id: int = Depends(require_fund_user),
+    ):
+        try:
+            row = svc(request).undo_last_sip(sip_id, user_id=user_id)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        if row is None:
+            raise HTTPException(404, "未找到该定投计划")
+        return envelope(request, row)
+
     @authed.get("/settings")
     def get_settings(request: Request, user_id: int = Depends(require_fund_user)):
         return envelope(request, svc(request).get_settings(user_id=user_id))

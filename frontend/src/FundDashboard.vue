@@ -1410,6 +1410,59 @@ async function toggleSipEnabled(plan: FundSipPlan, nextVal: boolean) {
   }
 }
 
+async function skipNextSipPlan(plan: FundSipPlan) {
+  if (busy.value) return
+  try {
+    await showConfirmDialog({
+      title: '跳过下期定投',
+      message: `跳过「${plan.item_name}」在 ${plan.next_run_date.slice(5)} 的 ¥${shortMoney(plan.amount)} 定投，直接顺延到下一周期？`,
+      confirmButtonText: '确认跳过',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  busy.value = true
+  modalError.value = ''
+  try {
+    const res = await fundApi.skipNextSip(plan.id)
+    if (res.dashboard) data.value = res.dashboard
+    else await load(false)
+    note.value = `已跳过 ${res.skipped_date.slice(5)} 定投，下次 ${res.next_run_date?.slice(5) || ''}`
+  } catch (e) {
+    modalError.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+
+async function undoLastSipPlan(plan: FundSipPlan) {
+  if (busy.value || !plan.last_run_date) return
+  try {
+    await showConfirmDialog({
+      title: '撤销该期自动定投',
+      message: `若支付宝当天暂停/限购未实际扣款，将撤销「${plan.item_name}」${plan.last_run_date.slice(5)} 自动记入的定投，并从当前持仓金额中扣回对应金额。`,
+      confirmButtonText: '确认撤销',
+      confirmButtonColor: '#d97706',
+      cancelButtonText: '取消',
+    })
+  } catch {
+    return
+  }
+  busy.value = true
+  modalError.value = ''
+  try {
+    const res = await fundApi.undoLastSip(plan.id)
+    if (res.dashboard) data.value = res.dashboard
+    else await load(false)
+    note.value = `已撤销 ${res.undone_date.slice(5)} 定投并扣回 ¥${shortMoney(res.undone_amount)}`
+  } catch (e) {
+    modalError.value = (e as Error).message
+  } finally {
+    busy.value = false
+  }
+}
+
 async function removeSipPlan(plan: FundSipPlan) {
   if (busy.value) return
   try {
@@ -2579,7 +2632,7 @@ onMounted(() => {
 
         <div class="fd-alignBox">
           <p class="fd-alignTip" style="margin-top: 0">
-            到点自动记入买入并算满7天批次，次日起自动复利（仅自动记账，不代客下单；遇 A股 / 港股 / 美股圣诞、复活、感恩等休市日自动顺延至下一个共同交易日）。
+            到点自动记入买入并算满期批次，次日起自动复利（仅自动记账，不代客下单；遇 A股/港股/美股休市自动顺延；纳指等 QDII 遇官方「暂停申购」或「单日限额低于定投金额」时自动跳过本期，也可手动跳过或撤销）。
           </p>
         </div>
 
@@ -2618,13 +2671,36 @@ onMounted(() => {
                 {{ sp.enabled ? '生效中' : '已暂停' }}
               </span>
             </div>
+            <div v-if="sp.last_skip_date && sp.last_skip_reason" class="fd-sipSkipNote">
+              ⏭️ {{ sp.last_skip_date.slice(5) }} {{ sp.last_skip_reason }}
+            </div>
             <div class="fd-sipFoot">
               <span>
                 下次 {{ sp.next_run_date.slice(5) }}
                 <template v-if="sp.total_runs > 0"> · 已记 {{ sp.total_runs }} 期（¥{{ shortMoney(sp.total_invested) }}）</template>
                 <template v-else> · 待首次自动记账</template>
               </span>
-              <button type="button" class="fd-tinyBtn" @click="openSipEditor(sp)">编辑</button>
+              <div class="fd-sipActs">
+                <button
+                  v-if="sp.enabled"
+                  type="button"
+                  class="fd-tinyBtn"
+                  :disabled="busy"
+                  @click="skipNextSipPlan(sp)"
+                >
+                  跳过下期
+                </button>
+                <button
+                  v-if="sp.can_undo_last && sp.last_run_date"
+                  type="button"
+                  class="fd-tinyBtn fd-warnBtn"
+                  :disabled="busy"
+                  @click="undoLastSipPlan(sp)"
+                >
+                  撤销{{ sp.last_run_date.slice(5) }}
+                </button>
+                <button type="button" class="fd-tinyBtn" @click="openSipEditor(sp)">编辑</button>
+              </div>
             </div>
           </div>
         </div>

@@ -277,6 +277,8 @@ class FundSipPlan(FundBase):
     start_date: Mapped[str] = mapped_column(String(16))  # YYYY-MM-DD
     next_run_date: Mapped[str] = mapped_column(String(16), index=True)  # YYYY-MM-DD
     last_run_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    last_skip_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    last_skip_reason: Mapped[str] = mapped_column(String(200), default="")
     min_hold_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     total_runs: Mapped[int] = mapped_column(Integer, default=0)
     total_invested: Mapped[float] = mapped_column(Float, default=0.0)
@@ -455,6 +457,12 @@ class FundDB:
             conn.exec_driver_sql(
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_fund_tx_sip_key ON fund_transactions (sip_key) WHERE sip_key IS NOT NULL"
             )
+
+            sip_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(fund_sip_plans)").fetchall()}
+            if "last_skip_date" not in sip_cols:
+                conn.exec_driver_sql("ALTER TABLE fund_sip_plans ADD COLUMN last_skip_date VARCHAR(16)")
+            if "last_skip_reason" not in sip_cols:
+                conn.exec_driver_sql("ALTER TABLE fund_sip_plans ADD COLUMN last_skip_reason VARCHAR(200) NOT NULL DEFAULT ''")
 
             # Classify existing US/global QDII off-exchange funds (e.g. Nasdaq/S&P 500) as market='US'
             # so US exchange holidays (Christmas, Thanksgiving, July 4, etc.) defer SIP cleanly.

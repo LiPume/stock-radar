@@ -2662,9 +2662,31 @@ label small {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   font-size: 11px;
   color: #64748b;
+}
+.fd-sipSkipNote {
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #b45309;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.fd-sipActs {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.fd-warnBtn {
+  border-color: #fcd34d;
+  background: #fffbeb;
+  color: #b45309;
 }
 .fd-weekChips {
   display: grid;

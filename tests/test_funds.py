@@ -1502,5 +1502,163 @@ class FundGlobalPresetTest(unittest.TestCase):
         self.assertTrue(ev_tp["decision"]["has_action"])
 
 
+class FundSipPurchaseGateTest(unittest.TestCase):
+    def test_qdii_suspension_and_limit_auto_skip_plus_manual_skip_undo_and_report(self):
+        import tempfile
+        from fastapi.testclient import TestClient
+        from backend.app.main import create_app
+
+        # 2026-12-28 Monday 10:00 (both CN & US markets open)
+        clock_box = {"now": datetime(2026, 12, 28, 10, 0, tzinfo=SHANGHAI)}
+        status_book = {
+            "161130": {"fund_code": "161130", "ok": True, "sgzt": "暂停申购", "sip_open": False, "daily_limit": 10.0},
+            "270042": {"fund_code": "270042", "ok": True, "sgzt": "限大额", "sip_open": True, "daily_limit": 5.0},
+            "017436": {"fund_code": "017436", "ok": True, "sgzt": "限大额", "sip_open": True, "daily_limit": 200.0},
+            "012620": {"fund_code": "012620", "ok": False, "sgzt": "", "sip_open": True, "daily_limit": None},
+        }
+        fetch_calls: list[list[str]] = []
+
+        def fake_status_fetcher(codes):
+            fetch_calls.append(sorted(codes))
+            return {c: status_book[c] for c in codes if c in status_book}
+
+        with tempfile.TemporaryDirectory() as td:
+            stock_path = Path(td) / "stock.db"
+            fund_path = Path(td) / "fund.db"
+
+            def make_svc() -> FundService:
+                return FundService(
+                    FundDB(f"sqlite:///{fund_path}"),
+                    quote_fetcher=lambda syms, _now: {s: _quote(s, 1.0, 1.0) for s in syms},
+                    purchase_status_fetcher=fake_status_fetcher,
+                    clock=lambda: clock_box["now"],
+                    scheduler_enabled=False,
+                )
+
+            app = create_app(
+                f"sqlite:///{stock_path}",
+                PasswordHasher().hash("adminpass"),
+                IdleScanner,
+                fund_service_factory=make_svc,
+            )
+            with TestClient(app) as client:
+                reg_a = client.post(
+                    "/api/v1/funds/auth/register",
+                    json={"phone": "13922223333", "password": "pass1234", "nickname": "纳指测试", "template": "blank"},
+                )
+                hdr_a = {"Authorization": f"Bearer {reg_a.json()['data']['access_token']}"}
+                reg_b = client.post(
+                    "/api/v1/funds/auth/register",
+                    json={"phone": "13922224444", "password": "pass1234", "nickname": "租户B", "template": "blank"},
+                )
+                hdr_b = {"Authorization": f"Bearer {reg_b.json()['data']['access_token']}"}
+
+                pool_id = client.post(
+                    "/api/v1/funds/pools", headers=hdr_a, json={"name": "纳指池", "total_budget": 10000}
+                ).json()["data"]["id"]
+
+                def add_fund(name, code, val=1000.0):
+                    return client.post(
+                        "/api/v1/funds/items",
+                        headers=hdr_a,
+                        json={
+                            "pool_id": pool_id,
+                            "name": name,
+                            "asset_type": "OFF_FUND",
+                            "fund_code": code,
+                            "current_value": val,
+                        },
+                    ).json()["data"]["id"]
+
+                id_susp = add_fund("易方达纳斯达克100(QDII-LOF)A", "161130")
+                id_lim = add_fund("广发纳指100ETF联接(QDII)A", "270042")
+                id_ok = add_fund("华宝纳斯达克精选(QDII)A", "017436")
+                id_err = add_fund("嘉实中证软件服务C", "012620")
+
+                # 1. Suspended fund (161130) -> auto-skipped, value unchanged, next_run_date moves to next day
+                s_susp = client.post(
+                    "/api/v1/funds/sips",
+                    headers=hdr_a,
+                    json={"fund_item_id": id_susp, "amount": 100, "frequency": "DAILY", "start_date": "2026-12-28"},
+                ).json()["data"]
+                self.assertEqual(s_susp["total_runs"], 0)
+                self.assertEqual(s_susp["last_skip_date"], "2026-12-28")
+                self.assertIn("暂停申购", s_susp["last_skip_reason"])
+                self.assertEqual(s_susp["next_run_date"], "2026-12-29")
+                self.assertFalse(s_susp["can_undo_last"])
+
+                # 2. Daily limit ¥5 < SIP ¥100 (270042) -> auto-skipped with exact limit message
+                s_lim = client.post(
+                    "/api/v1/funds/sips",
+                    headers=hdr_a,
+                    json={"fund_item_id": id_lim, "amount": 100, "frequency": "DAILY", "start_date": "2026-12-28"},
+                ).json()["data"]
+                self.assertEqual(s_lim["total_runs"], 0)
+                self.assertEqual(s_lim["last_skip_date"], "2026-12-28")
+                self.assertIn("限购 ¥5", s_lim["last_skip_reason"])
+                self.assertEqual(s_lim["next_run_date"], "2026-12-29")
+
+                # 3. Daily limit ¥200 >= SIP ¥100 (017436) -> executes cleanly!
+                s_ok = client.post(
+                    "/api/v1/funds/sips",
+                    headers=hdr_a,
+                    json={"fund_item_id": id_ok, "amount": 100, "frequency": "DAILY", "start_date": "2026-12-28"},
+                ).json()["data"]
+                self.assertEqual(s_ok["total_runs"], 1)
+                self.assertEqual(s_ok["last_run_date"], "2026-12-28")
+                self.assertTrue(s_ok["can_undo_last"])
+                self.assertEqual(s_ok["next_run_date"], "2026-12-29")
+
+                # 4. Upstream unavailable (012620 ok=False) -> conservative fallback executes normally
+                s_err = client.post(
+                    "/api/v1/funds/sips",
+                    headers=hdr_a,
+                    json={"fund_item_id": id_err, "amount": 50, "frequency": "DAILY", "start_date": "2026-12-28"},
+                ).json()["data"]
+                self.assertEqual(s_err["total_runs"], 1)
+
+                # Verify holding values on dashboard + idempotency (second call does not re-fetch or double-book)
+                calls_before = len(fetch_calls)
+                dash = client.get("/api/v1/funds/dashboard", headers=hdr_a).json()["data"]
+                self.assertEqual(len(fetch_calls), calls_before)
+                by_id = {it["id"]: it for it in dash["pools"][0]["items"]}
+                self.assertEqual(by_id[id_susp]["current_value"], 1000.0)
+                self.assertEqual(by_id[id_lim]["current_value"], 1000.0)
+                self.assertEqual(by_id[id_ok]["current_value"], 1100.0)
+                self.assertEqual(by_id[id_err]["current_value"], 1050.0)
+
+                # Verify daily report includes both executed SIP and skipped QDII SIP lines
+                rep = client.post("/api/v1/funds/report/send", headers=hdr_a).json()["data"]["report"]
+                self.assertIn("今日定投", rep["body"])
+                self.assertIn("定投跳过", rep["body"])
+                self.assertIn("暂停申购", rep["body"])
+                self.assertIn("限购 ¥5", rep["body"])
+
+                # 5. Tenant isolation on manual skip-next & undo-last
+                self.assertEqual(client.post(f"/api/v1/funds/sips/{s_ok['id']}/skip-next", headers=hdr_b).status_code, 404)
+                self.assertEqual(client.post(f"/api/v1/funds/sips/{s_ok['id']}/undo-last", headers=hdr_b).status_code, 404)
+
+                # 6. Manual undo-last on 017436 -> deducts ¥100, removes tx, does NOT re-book on next dashboard load
+                undo_res = client.post(f"/api/v1/funds/sips/{s_ok['id']}/undo-last", headers=hdr_a)
+                self.assertEqual(undo_res.status_code, 200)
+                ud = undo_res.json()["data"]
+                self.assertEqual(ud["undone_date"], "2026-12-28")
+                self.assertEqual(ud["undone_amount"], 100.0)
+                self.assertEqual(ud["total_runs"], 0)
+                self.assertFalse(ud["can_undo_last"])
+                self.assertIn("已手动撤销", ud["last_skip_reason"])
+                by_id_after = {it["id"]: it for it in ud["dashboard"]["pools"][0]["items"]}
+                self.assertEqual(by_id_after[id_ok]["current_value"], 1000.0)
+                self.assertEqual(len(by_id_after[id_ok]["transactions"]), 0)
+
+                # 7. Manual skip-next on 017436 -> advances next_run_date from 12-29 to 12-30
+                skip_res = client.post(f"/api/v1/funds/sips/{s_ok['id']}/skip-next", headers=hdr_a)
+                self.assertEqual(skip_res.status_code, 200)
+                sd = skip_res.json()["data"]
+                self.assertEqual(sd["skipped_date"], "2026-12-29")
+                self.assertEqual(sd["next_run_date"], "2026-12-30")
+                self.assertEqual(sd["last_skip_reason"], "手动跳过本期")
+
+
 if __name__ == "__main__":
     unittest.main()
