@@ -1115,6 +1115,10 @@ def _fetch_purchase_status_mobapi(code: str, timeout: float = 5.0) -> dict | Non
     datas = payload.get("Datas")
     if not isinstance(datas, Mapping) or not datas:
         return None
+    returned_code = str(datas.get("FCODE") or "").strip()
+    if returned_code != code:
+        # Guard against edge CDN cross-fund cache pollution (observed on HK nodes returning a wrong FCODE).
+        return None
     sgzt = str(datas.get("SGZT") or "").strip()
     shzt = str(datas.get("SHZT") or "").strip()
     dtzt_raw = datas.get("DTZT")
@@ -1160,15 +1164,17 @@ def _fetch_purchase_status_jjfl(code: str, timeout: float = 6.0) -> dict | None:
     opener = build_opener(NoKeyRedirect())
     with opener.open(req, timeout=timeout) as resp:
         html = resp.read().decode("utf-8", errors="ignore")
+    if code not in html:
+        return None
     clean = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
     m_dt = re.search(r"定投状态\s+(\S+)", clean)
-    m_lim = re.search(r"日累计申购限额\s+(\S+)", clean)
-    m_sg = re.search(r"交易状态[\s\S]{0,80}?申购状态\s+(\S+)", clean)
+    m_lim = re.search(r"日累计申购限额\s+(\S+)", clean) or re.search(r"单日累计购买上限\s*([0-9.,]+(?:万|亿)?元)", clean)
+    m_sg = re.search(r"交易状态[\s\S]{0,120}?申购状态\s+(\S+)", clean) or re.search(r"交易状态[：:]\s*(\S+)", clean)
     if not m_dt and not m_sg:
         return None
     dt_text = m_dt.group(1) if m_dt else ""
     sg_text = m_sg.group(1) if m_sg else ""
-    suspended_kw = any(k in sg_text for k in ("暂停", "封闭")) or any(k in dt_text for k in ("暂停", "不支持"))
+    suspended_kw = any(k in sg_text for k in ("暂停", "封闭", "终止")) or any(k in dt_text for k in ("暂停", "不支持"))
     sip_open = not suspended_kw
     daily_limit = _parse_limit_amount(m_lim.group(1) if m_lim else None)
     return {
@@ -1196,7 +1202,8 @@ def fetch_fund_purchase_status(fund_code: str, *, force: bool = False) -> dict:
         if cached and cached[1] == today_str and (now_ts - cached[0]) < _PURCHASE_STATUS_TTL_SECONDS:
             return dict(cached[2])
 
-    for fn in (_fetch_purchase_status_mobapi, _fetch_purchase_status_jjfl):
+    # Path-keyed jjfl HTML is immune to overseas CDN query-param cache mixups; mobapi serves as fallback.
+    for fn in (_fetch_purchase_status_jjfl, _fetch_purchase_status_mobapi):
         try:
             res = fn(code)
             if res and res.get("ok"):

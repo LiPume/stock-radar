@@ -1714,6 +1714,30 @@ class FundSipPurchaseGateTest(unittest.TestCase):
             self.assertIsNone(res)
             self.assertEqual(pushed, [])
 
+    def test_mobapi_mismatched_fcode_from_cdn_is_rejected(self):
+        import io
+        from backend.app.funds import quotes as qmod
+
+        fake_body = b'{"ErrCode":0,"Datas":{"FCODE":"161226","SGZT":"\xe6\x9a\x82\xe5\x81\x9c\xe7\x94\xb3\xe8\xb4\xad","DTZT":"0","BUY":false,"MAXSG":"100"}}'
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=5):
+                return _FakeResp(fake_body)
+
+        with patch.object(qmod, "build_opener", return_value=_FakeOpener()):
+            # Requesting 012620 but CDN returned 161226 -> MUST reject (return None)!
+            self.assertIsNone(qmod._fetch_purchase_status_mobapi("012620"))
+            # Requesting 161226 matches FCODE -> accepted!
+            matched = qmod._fetch_purchase_status_mobapi("161226")
+            self.assertIsNotNone(matched)
+            self.assertFalse(matched["sip_open"])
+
 
 if __name__ == "__main__":
     unittest.main()
