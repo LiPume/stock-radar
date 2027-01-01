@@ -1659,6 +1659,61 @@ class FundSipPurchaseGateTest(unittest.TestCase):
                 self.assertEqual(sd["next_run_date"], "2026-12-30")
                 self.assertEqual(sd["last_skip_reason"], "手动跳过本期")
 
+    def test_2027_cn_exchange_holidays_block_reports_and_sips_plus_2028_guard(self):
+        import tempfile
+        from backend.app.funds.engine import is_cn_trading_day, next_trading_day
+
+        # All 7 official 2027 SSE holidays are closed & calendar-covered
+        closed_2027 = [
+            date(2027, 1, 1),   # 元旦 (周五)
+            date(2027, 2, 5),   # 除夕 (周五)
+            date(2027, 2, 12),  # 春节 (周五)
+            date(2027, 4, 5),   # 清明 (周一)
+            date(2027, 5, 3),   # 劳动节 (周一)
+            date(2027, 5, 5),   # 劳动节 (周三)
+            date(2027, 6, 9),   # 端午 (周三)
+            date(2027, 9, 15),  # 中秋 (周三)
+            date(2027, 10, 1),  # 国庆 (周五)
+            date(2027, 10, 7),  # 国庆 (周四)
+        ]
+        for d in closed_2027:
+            self.assertEqual(is_cn_trading_day(d), (False, True), f"2027 holiday {d} must be closed")
+
+        open_2027 = [
+            date(2027, 1, 4),   # 元旦后开市
+            date(2027, 2, 15),  # 春节后开市
+            date(2027, 4, 6),   # 清明后开市
+            date(2027, 5, 6),   # 劳动节后开市
+            date(2027, 6, 10),  # 端午后开市
+            date(2027, 9, 16),  # 中秋后开市
+            date(2027, 10, 8),  # 国庆后开市
+        ]
+        for d in open_2027:
+            self.assertEqual(is_cn_trading_day(d), (True, True), f"2027 trading day {d} must be open")
+        self.assertEqual(next_trading_day(date(2027, 1, 1)), date(2027, 1, 4))
+
+        # Uncovered future year 2028 still blocks fixed CN statutory holidays (元旦/五一/国庆)
+        self.assertEqual(is_cn_trading_day(date(2028, 1, 1)), (False, False))
+        self.assertEqual(is_cn_trading_day(date(2028, 5, 1)), (False, False))
+        self.assertEqual(is_cn_trading_day(date(2028, 10, 2)), (False, False))
+        self.assertEqual(is_cn_trading_day(date(2028, 1, 4)), (True, False))
+
+        # On 2027-01-01 14:35 (New Year's Day), scheduled_tick MUST return None and send ZERO pushes!
+        pushed: list[tuple[str, str]] = []
+        with tempfile.TemporaryDirectory() as td:
+            db = FundDB(f"sqlite:///{td}/fund.db")
+            svc = FundService(
+                db,
+                quote_fetcher=lambda syms, _now: {s: _quote(s, 1.0, 2.0) for s in syms},
+                sender=lambda key, title, body: pushed.append((title, body)) or {"ok": True, "http_status": 200, "body": "{}"},
+                clock=lambda: datetime(2027, 1, 1, 14, 35, tzinfo=SHANGHAI),
+                scheduler_enabled=False,
+            )
+            svc.start()
+            res = svc.scheduled_tick()
+            self.assertIsNone(res)
+            self.assertEqual(pushed, [])
+
 
 if __name__ == "__main__":
     unittest.main()

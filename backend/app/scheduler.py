@@ -4,7 +4,7 @@ import os
 import re
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from scripts.market_probe import SHANGHAI, is_trading_day
+from scripts.market_probe import EXCHANGE_CLOSURES, SHANGHAI, is_trading_day
 from .db import Setting
 
 CLOSE_MINUTE = 15 * 60 + 45
@@ -89,7 +89,7 @@ def plan_status(db, now: datetime) -> dict:
     return {"next_scan_at": next_scan, "next_brief_at": next_brief, "planned_today": planned_today,
             "intraday_validated": verified, "intraday_count": verified_count,
             "close_only_count": len(holdings) - verified_count,
-            "market_open": session_open(local) if local.year <= 2026 else False}
+            "market_open": session_open(local) if local.year in EXCHANGE_CLOSURES else False}
 
 
 def make_scheduler(service):

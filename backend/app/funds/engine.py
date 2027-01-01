@@ -16,12 +16,21 @@ from .db import DEFAULT_77_RULES
 from .quotes import infer_hk_index_for_fund, item_primary_quote_key
 
 
+_CN_FIXED_HOLIDAYS = {(1, 1), (5, 1), (10, 1), (10, 2), (10, 3)}
+
+
 def is_cn_trading_day(day: date) -> tuple[bool, bool]:
-    """Return (is_trading_day, calendar_covered). Falls back to weekday outside SSE table."""
+    """Return (is_trading_day, calendar_covered).
+
+    Falls back to weekdays excluding fixed Gregorian CN statutory holidays (元旦/五一/国庆)
+    for uncovered future years so Jan 1 / May 1 / Oct 1-3 never trigger false holiday pushes.
+    """
     try:
         return sse_is_trading_day(day), True
     except ValueError:
-        return day.weekday() < 5, False
+        if day.weekday() >= 5 or (day.month, day.day) in _CN_FIXED_HOLIDAYS:
+            return False, False
+        return True, False
 
 
 def next_trading_day(day: date) -> date:

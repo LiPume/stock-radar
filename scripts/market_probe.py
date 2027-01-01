@@ -42,14 +42,27 @@ def current_time() -> datetime:
 HOLIDAYS_2026 = ((1, 1, 3), (2, 15, 23), (4, 4, 6), (5, 1, 5),
                  (6, 19, 21), (9, 25, 27), (10, 1, 7))
 
+# SSE 2027 closure notice (关于上海证券交易所2027年部分节假日休市安排的通知). Weekends remain closed.
+HOLIDAYS_2027 = (
+    (1, 1, 3),    # 元旦: 1月1日(周五) ~ 1月3日(周日)，1月4日开市
+    (2, 5, 13),   # 春节: 2月5日(周五·除夕) ~ 2月13日(周六)，2月14日周末休市，2月15日开市
+    (4, 3, 5),    # 清明节: 4月3日(周六) ~ 4月5日(周一)，4月6日开市
+    (5, 1, 5),    # 劳动节: 5月1日(周六) ~ 5月5日(周三)，5月6日开市
+    (6, 9, 9),    # 端午节: 6月9日(周三)，6月10日开市
+    (9, 15, 15),  # 中秋节: 9月15日(周三)，9月16日开市
+    (10, 1, 7),   # 国庆节: 10月1日(周五) ~ 10月7日(周四)，10月8日开市
+)
+
 
 # Only register complete years verified against SSE exchange closure notices:
 # 2025: https://www.sse.com.cn/disclosure/dealinstruc/closed/c/c_20241223_10767110.shtml
 # 2026: https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml
+# 2027: SSE 2027 holiday closure notice (元旦/春节/清明/劳动节/端午/中秋/国庆)
 EXCHANGE_CLOSURES = {
     2025: ((1, 1, 1), (1, 28, 31), (2, 1, 4), (4, 4, 6), (5, 1, 5),
            (5, 31, 31), (6, 1, 2), (10, 1, 8)),
     2026: HOLIDAYS_2026,
+    2027: HOLIDAYS_2027,
 }
 
 
