@@ -116,6 +116,9 @@ const txOpen = ref(false)
 const txItem = ref<FundItemView | null>(null)
 const txPool = ref<FundPoolView | null>(null)
 const txEditing = ref<FundTx | null>(null)
+const deleteTxOpen = ref(false)
+const deleteTxTarget = ref<FundTx | null>(null)
+const deleteTxAdjust = ref(true)
 const txForm = reactive({
   direction: 'BUY' as 'BUY' | 'SELL',
   trade_date: '',
@@ -744,23 +747,32 @@ async function saveTx() {
   }
 }
 
-async function removeTx(tx: FundTx) {
+function removeTx(tx: FundTx) {
+  modalError.value = ''
+  deleteTxTarget.value = tx
+  deleteTxAdjust.value = true
+  deleteTxOpen.value = true
+}
+
+async function confirmRemoveTx() {
+  if (!deleteTxTarget.value || busy.value) return
+  const tx = deleteTxTarget.value
+  const adjust = deleteTxAdjust.value
+  busy.value = true
+  modalError.value = ''
+  error.value = ''
   try {
-    await showConfirmDialog({
-      title: '删除记录',
-      message: `删除 ${tx.trade_date} ${tx.direction === 'BUY' ? '买入' : '卖出'} ¥${money(tx.amount)}？`,
-      confirmButtonText: '删除',
-      cancelButtonText: '取消',
-    })
-  } catch {
-    return
-  }
-  try {
-    await fundApi.deleteTx(tx.id, false)
-    note.value = '已删除'
+    await fundApi.deleteTx(tx.id, adjust)
+    deleteTxOpen.value = false
+    deleteTxTarget.value = null
+    note.value = adjust
+      ? `已删除记录并${tx.direction === 'BUY' ? '扣回' : '加回'}持仓 ¥${money(tx.amount)}`
+      : '已删除记录（持仓金额保持不变）'
     await load(false)
   } catch (e) {
-    error.value = (e as Error).message
+    modalError.value = (e as Error).message
+  } finally {
+    busy.value = false
   }
 }
 
@@ -2133,6 +2145,46 @@ onMounted(() => {
         <p v-if="modalError" class="fd-modalErr" role="alert">{{ modalError }}</p>
         <button class="primary wide" :disabled="busy">{{ busy ? '保存中…' : '保存' }}</button>
       </form>
+    </van-popup>
+
+    <!-- 弹窗：删除交易记录（默认同步扣回/加回持仓金额） -->
+    <van-popup
+      :show="deleteTxOpen"
+      position="bottom"
+      round
+      safe-area-inset-bottom
+      @click-overlay="!busy && (deleteTxOpen = false)"
+    >
+      <div v-if="deleteTxTarget" class="sheet">
+        <div class="sectionTitle">
+          <h2>删除交易记录</h2>
+          <button type="button" class="iconBtn" aria-label="关闭" @click="deleteTxOpen = false">
+            <van-icon aria-hidden="true" name="cross" />
+          </button>
+        </div>
+        <p class="meta">
+          {{ deleteTxTarget.trade_date }} {{ deleteTxTarget.direction === 'BUY' ? '买入' : '卖出' }} ¥{{ money(deleteTxTarget.amount) }}
+          <template v-if="deleteTxTarget.note"> · {{ deleteTxTarget.note }}</template>
+        </p>
+        <div class="fd-alignBox">
+          <div class="line">
+            <span>同步{{ deleteTxTarget.direction === 'BUY' ? '从持仓扣回' : '加回持仓' }} ¥{{ money(deleteTxTarget.amount) }}</span>
+            <van-switch v-model="deleteTxAdjust" size="22px" />
+          </div>
+          <p class="fd-alignTip">
+            {{
+              deleteTxAdjust
+                ? '推荐开启：记错基金或金额时删掉这笔记录，会自动把对应金额从当前持仓金额里回滚，不会残留虚高金额。'
+                : '关闭状态：仅删除这笔满 7 天批次流水，保持上方当前持仓金额不变（适合已手动校准过支付宝持仓时）。'
+            }}
+          </p>
+        </div>
+        <p v-if="modalError" class="fd-modalErr" role="alert">{{ modalError }}</p>
+        <button type="button" class="fd-dangerBtn wide" :disabled="busy" @click="confirmRemoveTx">
+          <van-icon aria-hidden="true" name="delete-o" />
+          <span>{{ busy ? '处理中…' : deleteTxAdjust ? '确认删除并同步持仓' : '仅删除记录（不改持仓）' }}</span>
+        </button>
+      </div>
     </van-popup>
 
     <!-- 弹窗：单只校对支付宝/券商持仓 -->

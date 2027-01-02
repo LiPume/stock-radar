@@ -1738,6 +1738,52 @@ class FundSipPurchaseGateTest(unittest.TestCase):
             self.assertIsNotNone(matched)
             self.assertFalse(matched["sip_open"])
 
+    def test_delete_transaction_with_adjust_value_rolls_back_holding(self):
+        import tempfile
+        from fastapi.testclient import TestClient
+        from backend.app.main import create_app
+
+        with tempfile.TemporaryDirectory() as td:
+            app = create_app(
+                f"sqlite:///{td}/stock.db",
+                PasswordHasher().hash("adminpass"),
+                IdleScanner,
+                fund_service_factory=lambda: FundService(
+                    FundDB(f"sqlite:///{td}/fund.db"),
+                    quote_fetcher=lambda syms, _now: {s: _quote(s, 1.0, 0.0) for s in syms},
+                    clock=lambda: datetime(2026, 12, 30, 18, 50, tzinfo=SHANGHAI),
+                    scheduler_enabled=False,
+                ),
+            )
+            with TestClient(app) as client:
+                reg = client.post(
+                    "/api/v1/funds/auth/register",
+                    json={"phone": "13933334444", "password": "pass1234", "nickname": "回滚测试", "template": "blank"},
+                )
+                hdr = {"Authorization": f"Bearer {reg.json()['data']['access_token']}"}
+                pid = client.post("/api/v1/funds/pools", headers=hdr, json={"name": "恒科", "total_budget": 2000}).json()["data"]["id"]
+                iid = client.post(
+                    "/api/v1/funds/items",
+                    headers=hdr,
+                    json={"pool_id": pid, "name": "恒生科技A", "asset_type": "OFF_FUND", "fund_code": "013402", "current_value": 50.0},
+                ).json()["data"]["id"]
+
+                # Accidental ¥200 buy bumps current_value from 50 -> 250
+                tx_id = client.post(
+                    f"/api/v1/funds/items/{iid}/transactions",
+                    headers=hdr,
+                    json={"direction": "BUY", "trade_date": "2026-12-30", "amount": 200.0, "update_value": True},
+                ).json()["data"]["id"]
+                dash_mid = client.get("/api/v1/funds/dashboard", headers=hdr).json()["data"]
+                self.assertEqual(dash_mid["pools"][0]["items"][0]["current_value"], 250.0)
+
+                # Deleting with adjust_value=true rolls current_value cleanly back to 50.0!
+                del_resp = client.delete(f"/api/v1/funds/transactions/{tx_id}?adjust_value=true", headers=hdr)
+                self.assertEqual(del_resp.status_code, 200)
+                dash_after = client.get("/api/v1/funds/dashboard", headers=hdr).json()["data"]
+                self.assertEqual(dash_after["pools"][0]["items"][0]["current_value"], 50.0)
+                self.assertEqual(len(dash_after["pools"][0]["items"][0]["transactions"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
